@@ -26,6 +26,7 @@ cd D:\kaoyanruanjian\backend
 | 文件 | 职责 |
 | --- | --- |
 | `main.py` | 装配层：lifespan / CORS / 参数校验异常 / 静态托管（业务路由已拆出） |
+| `security.py` | 写操作的 Origin / Referer 白名单中间件（只拦 POST/PUT/PATCH/DELETE，`GET` 不受影响） |
 | `routers/` | 按业务域拆分的路由：`core`（健康检查/模型/书架/状态机）、`study`、`articles`、`reading`、`admin`、`tutor` |
 | `study_state.py` | 五轮状态机与艾宾浩斯复习间隔（取词 SQL、判定、跃迁） |
 | `scheduler.py` | 周五晚自动发布周阅读的后台线程（`start()` / `stop()`） |
@@ -46,6 +47,10 @@ cd D:\kaoyanruanjian\backend
 | `LOCAL_MODE` | `1` 允许回环地址未登录时落到占位账号（保留旧进度）；`0` 强制登录 |
 | `LLM_*` / `LLM_FALLBACK_*` | 可选。`BASE_URL` / `MODEL` / `API_KEY` 三家信息全走配置，不写死模型名；留空则本地生成 |
 | `LLM_TIMEOUT` | 单次调用超时秒数，默认 12 |
+| `ALLOW_LOCAL_ADMIN` | `1` 允许回环请求直接管理词库；留空 = 跟随 `LOCAL_MODE`；对外部署必须显式 `0` |
+| `COOKIE_SECURE` | HTTPS 部署设 `1`（Cookie 加 `Secure`） |
+| `ALLOWED_ORIGINS` | 额外放行的来源，逗号分隔；默认已含 Vite 的 `localhost:5173` / `127.0.0.1:5173` |
+| `TRUST_FORWARDED_HOST` | 只有反向代理无法透传 `Host` 时才设 `1`（取 `X-Forwarded-Host` 最后一跳） |
 
 ## 关键约束
 
