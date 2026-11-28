@@ -155,6 +155,68 @@ def test_mark_blanks_rejects_bad_picks():
     assert chat._mark_blanks(PASSAGE, tokens, good[:10]) is not None
 
 
+def test_cloze_spread_flags_clustered_and_empty_edges():
+    n = 200
+    even = [10 + i * 20 for i in range(10)]
+    assert chat._spread_problem(even, n) is None
+    # all ten in the first tenth: the tail alone is empty far beyond the margin
+    assert chat._spread_problem([2, 4, 6, 8, 10, 12, 14, 16, 18, 20], n)
+    # fine at both ends but a 85-token hole in the middle
+    assert chat._spread_problem([5, 20, 35, 50, 65, 150, 165, 180, 190, 195], n)
+    # spread but the opening is empty
+    assert chat._spread_problem([40, 60, 80, 100, 120, 140, 160, 175, 185, 195], n)
+    assert chat._spread_problem(even[:9], n) == "挖空数量不对"
+
+
+def test_cloze_bands_are_non_empty_and_cover_candidates():
+    _tokens, cands = chat._cloze_candidates(PASSAGE)
+    bands = chat._cloze_bands(cands)
+    assert len(bands) == 10
+    assert all(hi > lo for lo, hi in bands), bands
+    assert bands[0][0] == 0 and bands[-1][1] == len(cands)
+    assert [b[0] for b in bands[1:]] == [b[1] for b in bands[:-1]]  # no gap, no overlap
+
+
+def test_spread_hint_names_empty_and_doubled_bands():
+    _tokens, cands = chat._cloze_candidates(PASSAGE)
+    bands = chat._cloze_bands(cands)
+    wide = next(i for i, (lo, hi) in enumerate(bands) if hi - lo >= 2)
+    loose = (wide + 1) % 10
+    nums = [bands[wide][0] + 1, bands[wide][1]] + [
+        bands[j][0] + 1 for j in range(10) if j not in (wide, loose)]
+    picks = [{"n": n, "explanation": "x"} for n in nums]
+    hint = chat._spread_hint(picks, cands, bands, "结尾没有空")
+    assert "结尾没有空" in hint
+    assert f"Bands with no pick: {loose + 1}" in hint, hint
+    assert f"Bands with more than one pick: {wide + 1}" in hint, hint
+
+
+def test_cloze_picks_retry_names_the_empty_bands():
+    tokens, cands = chat._cloze_candidates(PASSAGE)
+    bands = chat._cloze_bands(cands)
+    clustered = {"picks": [{"n": i, "explanation": "x"} for i in range(1, 11)]}
+    even = {"picks": [{"n": lo + 1, "explanation": "x"} for lo, _hi in bands]}
+    prompts, replies = [], [clustered, even]
+
+    def fake_generate_json(prompt, validator=None, **_kw):
+        prompts.append(prompt)
+        data = replies.pop(0)
+        if validator is not None and not validator(data):
+            raise AssertionError("stub payload should pass the hard-rule validator")
+        return data, "stub"
+
+    original = chat.generate_json
+    chat.generate_json = fake_generate_json
+    try:
+        picks = chat._cloze_picks(PASSAGE, tokens, cands, {"code": "cet4"})
+    finally:
+        chat.generate_json = original
+
+    assert picks == even["picks"], "the retry result must be returned, not the clustered one"
+    assert len(prompts) == 2
+    assert "Correction:" in prompts[1] and "Bands with no pick" in prompts[1], prompts[1]
+
+
 def test_cloze_picks_validator():
     ok = {"picks": [{"n": i, "explanation": "x"} for i in range(1, 11)]}
     assert chat._cloze_picks_valid(ok, 40)

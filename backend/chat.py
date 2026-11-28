@@ -19,6 +19,7 @@ Design rules (mirror docs/design-decisions.md):
 """
 
 import json
+import math
 import os
 import random
 import re
@@ -557,11 +558,68 @@ def _cloze_picks_valid(data, n_cands):
     return len(set(nums)) == 10
 
 
-def _cloze_picks(passage, cands, book):
-    """Ask the model ONLY which numbered words to blank — never to rewrite text."""
+def _cloze_bands(cands, parts=10):
+    """Split the candidate list into `parts` position-ordered, non-empty bands.
+
+    `_cloze_candidates` walks the passage left to right, so splitting the list by
+    index is the same as splitting by position. With `len(cands) >= 12` (enforced
+    by `_cloze_card`) every band holds at least one word.
+    """
+    n = len(cands)
+    return [(i * n // parts, (i + 1) * n // parts) for i in range(parts)]
+
+
+def _spread_problem(idxs, n_tokens):
+    """Why these blank positions are badly distributed, or None when they are fine.
+
+    Thresholds scale with the passage: `ideal` is the spacing of an even 10-way
+    split, so a 200-token article tolerates a 50-token gap and a longer one
+    proportionally more. The rule rejects "they all landed in the first half"
+    without imposing a fixed rhythm — two blanks in one sentence are still fine.
+    """
+    if len(idxs) != 10:
+        return "挖空数量不对"
+    ideal = n_tokens / 10
+    margin = max(6, math.ceil(ideal * 1.5))
+    limit = max(12, math.ceil(ideal * 2.5))
+    ordered = sorted(idxs)
+    if ordered[0] > margin:
+        return f"开篇 {ordered[0]} 个词里没有空（上限 {margin}）"
+    tail = n_tokens - 1 - ordered[-1]
+    if tail > margin:
+        return f"结尾 {tail} 个词里没有空（上限 {margin}）"
+    worst = max(b - a for a, b in zip(ordered, ordered[1:]))
+    if worst > limit:
+        return f"中间有 {worst} 个词的连续空档（上限 {limit}）"
+    return None
+
+
+def _cloze_prompt(passage, cands, book, bands=None):
+    """Prompt for step two: pick numbers, never rewrite the text.
+
+    With `bands` the numbered list is grouped into 10 position bands and the
+    model must take exactly one number from each, which makes clustering
+    impossible instead of merely discouraged.
+    """
     p = profile_for(book)
-    listing = "\n".join(f"{n}) {word}" for n, (_idx, word) in enumerate(cands, 1))
-    prompt = (
+    if bands is None:
+        listing = "\n".join(f"{n}) {word}" for n, (_idx, word) in enumerate(cands, 1))
+        spread_rule = (
+            "2. Spread them across the whole passage — roughly one blank every "
+            "15-25 words. Do not cluster them in the first half.\n"
+        )
+    else:
+        rows = []
+        for no, (lo, hi) in enumerate(bands, 1):
+            words = ", ".join(f"{n}) {cands[n - 1][1]}" for n in range(lo + 1, hi + 1))
+            rows.append(f"[band {no}] {words}")
+        listing = "\n".join(rows)
+        spread_rule = (
+            "2. The list is pre-split into 10 bands, top to bottom of the passage. "
+            "Pick EXACTLY ONE number from each band, so the blanks are evenly "
+            "spread and none sit next to another.\n"
+        )
+    return (
         f"You are an experienced {p['exam_en']} teacher writing a cloze test. "
         "Below is a passage and a numbered list of its words. Choose exactly 10 "
         "of those numbers to blank out.\n"
@@ -569,8 +627,7 @@ def _cloze_picks(passage, cands, book):
         '"explanation":"中文解析：为什么填这个词（一句话）"}, ...]}\n'
         "Rules:\n"
         "1. Exactly 10 picks, all different numbers, all taken from the list.\n"
-        "2. Spread them across the whole passage — roughly one blank every "
-        "15-25 words. Do not cluster them in the first half.\n"
+        + spread_rule +
         "3. Pick words a learner must infer from context (verbs, nouns, "
         "adjectives, adverbs); skip proper nouns and words the sentence makes "
         "obvious.\n"
@@ -578,8 +635,70 @@ def _cloze_picks(passage, cands, book):
         f"fits; do not use option letters. Difficulty: {p['level']}\n\n"
         "Numbered words:\n" + listing + "\n\nPassage:\n" + passage
     )
+
+
+def _pick_idxs(picks, cands):
+    """Token index of each pick, in pick order."""
+    return [cands[int(it["n"]) - 1][0] for it in picks]
+
+
+def _spread_hint(picks, cands, bands, problem):
+    """Concrete complaint appended to the retry prompt.
+
+    "Reply was invalid" makes the model re-roll; naming the empty band and the
+    over-full one makes it repair. The measured failure is exactly this: the
+    model skips one band and doubles another.
+    """
+    nums = [int(it["n"]) for it in picks]
+    counts = [sum(1 for n in nums if lo <= n - 1 < hi) for lo, hi in bands]
+    empty = [i + 1 for i, c in enumerate(counts) if c == 0]
+    extra = [i + 1 for i, c in enumerate(counts) if c > 1]
+    parts = [f"Your previous picks were rejected: {problem}."]
+    if empty:
+        parts.append("Bands with no pick: " + ", ".join(map(str, empty)) + ".")
+    if extra:
+        parts.append("Bands with more than one pick: " + ", ".join(map(str, extra))
+                     + " (keep only one each).")
+    parts.append("Return the corrected JSON with exactly 10 numbers, choosing at "
+                 "least one word from every band.")
+    return "\n\nCorrection: " + " ".join(parts)
+
+
+def _cloze_picks(passage, tokens, cands, book):
+    """Ask the model ONLY which numbered words to blank — never to rewrite text.
+
+    Geometry is enforced by `_spread_problem`, not by rejecting band gaps: a set
+    of blanks that skips one band but still reads evenly is fine, and rejecting
+    it costs a whole extra generation. The bands exist to steer the model toward
+    an even spread, because measurement shows the free-form prompt puts all ten
+    blanks in the first 60 words of a 215-word passage. One targeted retry names
+    the empty band; if that also reads unevenly, the better-behaved result is used
+    anyway rather than dropping the card to the single-shot fallback.
+    """
+    bands = _cloze_bands(cands)
+    base = _cloze_prompt(passage, cands, book, bands=bands)
+    best, hint = None, ""
+    for _attempt in range(2):
+        try:
+            data, _prov = generate_json(
+                base + hint,
+                validator=lambda d: _cloze_picks_valid(d, len(cands)),
+                max_tokens=800, timeout=60)
+        except (GenerationFailed, NoProvider):
+            continue
+        picks = data["picks"]
+        problem = _spread_problem(_pick_idxs(picks, cands), len(tokens))
+        if problem is None:
+            return picks
+        best, hint = picks, _spread_hint(picks, cands, bands, problem)
+    if best is not None:
+        return best
+
+    # Both banded attempts failed to parse at all: fall back to the free prompt,
+    # which at least still cannot point outside the passage.
     data, _prov = generate_json(
-        prompt, validator=lambda d: _cloze_picks_valid(d, len(cands)),
+        _cloze_prompt(passage, cands, book),
+        validator=lambda d: _cloze_picks_valid(d, len(cands)),
         max_tokens=800, timeout=60)
     return data["picks"]
 
@@ -635,7 +754,7 @@ def _cloze_card(bank, book):
     if len(cands) < 12:
         return None
     try:
-        picks = _cloze_picks(passage, cands, book)
+        picks = _cloze_picks(passage, tokens, cands, book)
     except (GenerationFailed, NoProvider, ValueError, KeyError, TypeError):
         return None
     chosen = [(cands[int(it["n"]) - 1][0], it.get("explanation", "")) for it in picks]

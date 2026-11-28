@@ -47,6 +47,8 @@ DEFAULT_ALLOWED = "http://localhost:5173,http://127.0.0.1:5173"
 LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 _REJECT_BODY = json.dumps({"detail": "跨站请求被拒绝"}, ensure_ascii=False).encode("utf-8")
+# Upper bound on how much of a rejected request body we are willing to read.
+_MAX_DRAIN = 1 << 20
 
 
 def norm_netloc(value):
@@ -143,12 +145,25 @@ class OriginGuard:
                 forwarded = headers.get("x-forwarded-host") if self.trust_forwarded else None
                 allowed = allowed_netlocs(host, forwarded, self.extra)
                 if not source_allowed(source, allowed, host_of(norm_netloc(host))):
-                    await self._reject(send)
+                    await self._reject(receive, send)
                     return
         await self.app(scope, receive, send)
 
     @staticmethod
-    async def _reject(send):
+    async def _reject(receive, send):
+        """Drain the body, then refuse, then close.
+
+        Answering a POST without reading its body leaves unread bytes in the
+        socket; the server's RST can then discard the 403 and the client reports
+        a connection abort (WinError 10053) instead of the rejection. Observed
+        exactly that in the end-to-end check, so drain first and ask for a close.
+        """
+        drained = 0
+        while drained < _MAX_DRAIN:
+            message = await receive()
+            if message.get("type") != "http.request" or not message.get("more_body"):
+                break
+            drained += len(message.get("body", b""))
         await send({
             "type": "http.response.start",
             "status": 403,
@@ -156,6 +171,7 @@ class OriginGuard:
                 (b"content-type", b"application/json; charset=utf-8"),
                 (b"content-length", str(len(_REJECT_BODY)).encode("latin-1")),
                 (b"x-blocked-by", b"origin-guard"),
+                (b"connection", b"close"),
             ],
         })
         await send({"type": "http.response.body", "body": _REJECT_BODY})
