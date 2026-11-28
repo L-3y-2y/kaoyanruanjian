@@ -351,7 +351,7 @@ R4 的汉语释义**不机器判分**：需求定的是「写完显示标准答�
 
 ### 31.5 评审说"没提 SameSite"，其实代码里是 `lax`
 
-`auth.py:_set_cookie()` 一直是 `httponly=True, samesite="lax", secure=COOKIE_SECURE`。缺的是**文档**，不是防御。已在 §9 补三小段：CSRF 现状（SameSite=lax + JSON POST + 不放开 CORS，故无 CSRF token，也没有 Origin 校验）、Session 生命周期（登录签发新的 256-bit 随机 token，不采信客户端标识 → 无会话固定；但不踢旧会话，多设备可并存）、限速实现（进程内字典，多 worker 失效）。
+`auth.py:_set_cookie()` 一直是 `httponly=True, samesite="lax", secure=COOKIE_SECURE`。缺的是**文档**，不是防御。当时在 §9 补了三小段：CSRF 现状（SameSite=lax + JSON POST + 不放开 CORS，故无 CSRF token）、Session 生命周期（登录签发新的 256-bit 随机 token，不采信客户端标识 → 无会话固定；但不踢旧会话，多设备可并存）、限速实现（进程内字典，多 worker 失效）。当时确实承认"没有 Origin 校验"，这条后来按 §33 补成了代码，不再只是文档说明。
 
 ### 31.6 评审说"缺单元测试"，补了最小可跑的一套
 
@@ -408,3 +408,65 @@ R4 的汉语释义**不机器判分**：需求定的是「写完显示标准答�
 **验收方式**：拆分前后逐条比对 OpenAPI 路径集合（旧 38 条 + auth 5 条 = 43 条），结果完全一致；再对 19 个只读接口做 200 冒烟 + `POST /api/study/heartbeat` 写路径 + 15 个单测。
 
 **踩到的坑**：`main.py` 里已有一个 `/api/pool` 路由函数叫 `pool`，`from db import pool` 被它覆盖，`/api/health` 报 `'function' object has no attribute 'stats'`——改成 `from db import pool as db_pool`。拆到 `routers/core.py` 后同名函数与导入不再冲突，但别名保留，避免下次再加路由时重犯。
+
+---
+
+## 33. 安全边界：五条建议里只有一条是该改代码的（2026-11-28）
+
+有人建议补一段"安全边界补充说明"：SameSite、CSRF/Origin 校验、Session 轮换、限速多进程限制、DB 账号最小权限。逐条对着代码核实后，结论和这条建议的预设不一样——**五条里三条其实一直做到了，一条是刻意的设计取舍，只有 Origin 校验是真缺口**。
+
+### 33.1 先核实，别照单认罪
+
+| 建议条目 | 代码实际状态 | 结论 |
+| --- | --- | --- |
+| SameSite | `_set_cookie()` 一直是 `httponly=True, samesite="lax"`, `secure` 跟随 `COOKIE_SECURE` | 本就有，只是文档没写 |
+| CSRF / Origin 校验 | CORS 只放行 `localhost:5173`，但完全没有 Origin/Referer 校验 | **真缺口，改代码** |
+| Session 轮换 | 登录必签新 token（每次 `INSERT user_session`），但旧 token 不失效 | 措辞要精确，否则被反咬"有 fixation 漏洞" |
+| 限速多进程 | 进程内 `dict` + 线程锁，5 次/60 秒/(IP+用户名) | 真实，但属部署约束 |
+| DB 最小权限 | `SHOW GRANTS` 实证：只有 `kaoyanruanjian.*` 的 DML+DDL，无全局、无 `FILE/PROCESS/SUPER` | 本就有，只是文档没写 |
+
+如果按建议原文把五条都写成"已知局限"，会把三个已经做到的优点写丢，还会因为"未做 Session 轮换"这种不实表述被反咬。文档按三栏写：**已经做到 / 刻意不做 / 本次补上**（`docs/项目架构说明.md` §9.1）。
+
+### 33.2 顺带发现的真 bug：空值开关
+
+`backend/.env` 里是 `ALLOW_LOCAL_ADMIN=`（空值），代码是：
+
+```python
+ALLOW_LOCAL_ADMIN = os.getenv("ALLOW_LOCAL_ADMIN", "1" if LOCAL_MODE else "0") != "0"
+```
+
+`os.getenv` 的默认值只在**变量不存在**时生效，空字符串是"存在且为空"，于是 `"" != "0"` → **True**。也就是说 `LOCAL_MODE=0`（强制登录）时，只要 `.env` 里留着这一行空的，本机回环请求仍然握有管理员权限。改成"空 = 未设"：
+
+```python
+_local_admin = os.getenv("ALLOW_LOCAL_ADMIN", "").strip()
+ALLOW_LOCAL_ADMIN = (_local_admin != "0") if _local_admin else LOCAL_MODE
+```
+
+`.env` 与 `.env.example` 同时改成显式 `1`。这类 bug 光看文档发现不了，是核对代码时才撞出来的。
+
+### 33.3 Origin 校验怎么做的
+
+`backend/security.py`，纯 ASGI 中间件（不读 body、不建任务组，实测延迟在噪声内）。判定表：
+
+| 客户端发来的头 | 处理 | 理由 |
+| --- | --- | --- |
+| 无 `Origin` 也无 `Referer` | 放行 | curl/自检/服务端调用不发这两个头，也没有可被利用的 Cookie |
+| 有 `Origin` | host:port 必须白名单，否则 403 | 跨站表单与 `fetch` 一定带 `Origin` |
+| 只有 `Referer` | 用 `Referer` 的 host:port 判 | Safari 同源 POST 有时只发 Referer |
+| `Origin: null` | 403 | sandboxed iframe / `file://` 无可信 host |
+
+白名单 = 请求自身 `Host` + `ALLOWED_ORIGINS`（默认 Vite 5173）+ 「请求来自回环则任意回环来源」。`X-Forwarded-Host` 默认**不信**（要 `TRUST_FORWARDED_HOST=1`）——客户端自己能发这个头，默认信任等于允许别人往白名单里塞域名。比较只看 host:port 不看 scheme。
+
+三个刻意取舍：
+
+- **只拦写操作**：`GET/HEAD/OPTIONS` 放行，配置写错也不会让学员读不了书；
+- **不引 CSRF token**：白名单已覆盖同站子域这类 SameSite 盲区，token 要改前端每一个写请求、还要处理多标签页与刷新丢失；
+- **`Host` 入白名单**：直接 IP、局域网、自定义域名都不用改配置，但反向代理必须透传 `Host`。
+
+### 33.4 验收
+
+- `test_units.py` 新增 3 个用例（`norm_netloc` 各种畸形输入、同站子域拒绝、`X-Forwarded-Host` 只取最后一跳），18/18 通过；
+- `verify_full.py` 新增 [12b]：伪造 `Origin`（`evil.example` / `blog.example.com` / `null`）→ 403，同源 / 仅 `Referer` / 无头 → 200，`GET` 带伪造 `Origin` → 200；
+- 手工 curl 复核同上，403 响应体 `{"detail": "跨站请求被拒绝"}` 且带 `x-blocked-by: origin-guard`，便于日志里区分是被拦还是业务报错。
+
+**仍然不做的**：多 worker 共享限速（§9.1 ②）、登录踢旧会话、迁移账号与运行账号分离。这三条都有明确代价，写在文档里比塞进代码更诚实。

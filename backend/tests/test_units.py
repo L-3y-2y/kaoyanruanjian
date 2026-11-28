@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import chat  # noqa: E402
 import content  # noqa: E402
+import security  # noqa: E402
 from exam_profile import PROFILES, profile_for, qtypes_for, word_range  # noqa: E402
 
 # ---------------------------------------------------------------- exam profile
@@ -185,6 +186,47 @@ def test_card_valid_rejects_short_passage():
                                                              "C": "c", "D": "d"},
                            "answer": "A", "explanation": "e"} for i in range(1, 5)]}
     assert not chat._card_valid(card, "reading", {"code": "gk"})
+
+
+# ------------------------------------------------------------------ csrf guard
+
+
+def test_norm_netloc():
+    assert security.norm_netloc("http://Example.com:443/a/b") == "example.com"
+    assert security.norm_netloc("https://example.com") == "example.com"
+    assert security.norm_netloc("http://example.com:80") == "example.com"
+    assert security.norm_netloc("http://127.0.0.1:8000/x") == "127.0.0.1:8000"
+    assert security.norm_netloc("example.com:8080") == "example.com:8080"
+    assert security.norm_netloc("http://[::1]:8000") == "[::1]:8000"
+    assert security.norm_netloc("http://example.com.") == "example.com"
+    # Nothing trustable here: sandboxed iframe, file://, junk, bad port.
+    for bad in ("null", "", "   ", None, "http://ex.com:99999", "://nope"):
+        assert security.norm_netloc(bad) is None, bad
+
+
+def test_origin_guard_decisions():
+    allowed = security.allowed_netlocs("127.0.0.1:8000")
+    req_host = "127.0.0.1"          # what host_of(norm_netloc(...)) yields
+    assert security.source_allowed("http://127.0.0.1:8000", allowed, req_host)
+    assert security.source_allowed("http://127.0.0.1:8000/deep/path", allowed, req_host)
+    assert security.source_allowed("http://localhost:5173", allowed, req_host)
+    assert not security.source_allowed("http://evil.example", allowed, req_host)
+    # Same-site subdomain is exactly what SameSite=Lax does NOT stop.
+    assert not security.source_allowed("http://blog.example.com", allowed, "app.example.com")
+    assert not security.source_allowed("null", allowed, req_host)
+
+    # A different dev port still works while the request itself is loopback...
+    assert security.source_allowed("http://localhost:5174", allowed, req_host)
+    # ...but a loopback Origin against a real host is not a free pass.
+    assert not security.source_allowed("http://localhost:5174", allowed, "app.example.com")
+
+
+def test_origin_guard_respects_proxy_header():
+    allowed = security.allowed_netlocs("127.0.0.1:8000", "evil.example, app.example.com")
+    # Only the last hop (the one the trusted proxy appended) is used.
+    assert "app.example.com" in allowed
+    assert "evil.example" not in allowed
+    assert security.source_allowed("https://app.example.com", allowed, "app.example.com")
 
 
 # ---------------------------------------------------------------------- runner

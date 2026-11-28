@@ -64,6 +64,25 @@ class Client:
             detail = exc.read().decode("utf-8", "replace")
             raise AssertionError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
 
+    def status(self, path, method="GET", body=None, headers=None):
+        """Return (status, payload) for 4xx/5xx instead of raising."""
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        all_headers = {"Content-Type": "application/json"}
+        if headers:
+            all_headers.update(headers)
+        req = urllib.request.Request(BASE + path, data=data, method=method,
+                                     headers=all_headers)
+        try:
+            with self.opener.open(req, timeout=60) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            try:
+                return exc.code, json.loads(raw)
+            except ValueError:
+                return exc.code, {"raw": raw}
+
 
 def snapshot():
     # A fresh connection each time: a long-lived REPEATABLE READ connection
@@ -359,6 +378,32 @@ def main():
                 assert admin_cli.call("/api/health")["llm_model"] == original
         else:
             print("[12a] model switching skipped (no LLM key configured)")
+
+        # [12b] Origin/Referer guard. Only browsers send these headers, so the
+        # "no header" case must stay open for curl and this script; a forged
+        # Origin must be rejected before the request reaches a router.
+        body = {"seconds": 1}
+        code, _ = cli.status("/api/study/heartbeat", "POST", body=body,
+                             headers={"Origin": "http://evil.example"})
+        assert code == 403, f"forged Origin must be rejected, got {code}"
+        code, _ = cli.status("/api/study/heartbeat", "POST", body=body,
+                             headers={"Origin": "http://blog.example.com"})
+        assert code == 403, f"same-site subdomain must be rejected, got {code}"
+        code, _ = cli.status("/api/study/heartbeat", "POST", body=body,
+                             headers={"Origin": "null"})
+        assert code == 403, f"sandboxed-iframe Origin must be rejected, got {code}"
+        # Same-origin, Referer-only (Safari) and no-header clients all pass.
+        for label, hdr in (
+            ("origin", {"Origin": BASE}),
+            ("referer", {"Referer": BASE + "/index.html"}),
+            ("none", {}),
+        ):
+            code, _ = cli.status("/api/study/heartbeat", "POST", body=body, headers=hdr)
+            assert code == 200, f"{label} POST must pass, got {code}"
+        # GET is never blocked: a forged Origin cannot make reading fail.
+        code, _ = cli.status("/api/health", headers={"Origin": "http://evil.example"})
+        assert code == 200, f"safe method must not be blocked, got {code}"
+        print("[12b] origin guard OK: forged Origin 403, same-origin/referer/no-header 200")
 
         final = snapshot()
         assert final == before, f"legacy data changed! {before} -> {final}"

@@ -30,7 +30,11 @@ LOCAL_MODE = os.getenv("LOCAL_MODE", "1") != "0"
 # The local-mode admin shortcut follows LOCAL_MODE by default so single-machine
 # self-use keeps working. Set ALLOW_LOCAL_ADMIN=0 to disable it independently
 # (required for any shared deployment, reverse proxy, or --host 0.0.0.0).
-ALLOW_LOCAL_ADMIN = os.getenv("ALLOW_LOCAL_ADMIN", "1" if LOCAL_MODE else "0") != "0"
+# An EMPTY value is treated as "not set", not as "on": `ALLOW_LOCAL_ADMIN=` left
+# over in a copied .env used to evaluate as True (`"" != "0"`) and silently kept
+# the loopback admin shortcut alive even with LOCAL_MODE=0.
+_local_admin = os.getenv("ALLOW_LOCAL_ADMIN", "").strip()
+ALLOW_LOCAL_ADMIN = (_local_admin != "0") if _local_admin else LOCAL_MODE
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") != "0"
 FORWARDED_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
                      "forwarded", "x-real-ip")

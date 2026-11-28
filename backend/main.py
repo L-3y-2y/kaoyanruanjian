@@ -11,6 +11,8 @@ Rules that must never be broken (see docs/design-decisions.md):
   - Every user-data endpoint resolves its identity from the session cookie,
     never from anything the browser sends as a user id.
   - Articles and weekly reading never write back to `progress`.
+  - State-changing requests carrying a browser `Origin`/`Referer` that is not
+    ours are rejected by `security.OriginGuard` before they reach a router.
 """
 
 import threading
@@ -28,10 +30,14 @@ from auth import router as auth_router
 from db import init_schema, transaction
 from routers import admin, articles, core, reading, study, tutor
 from scheduler import WeeklyPublisher
+from security import OriginGuard
 from seed import ensure_words
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "frontend" / "dist"
+# Dev server origins. Listed once here and used by BOTH the CORS layer and the
+# Origin guard so the two can never disagree about what counts as "us".
+DEV_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 publisher = WeeklyPublisher()
 
 
@@ -51,9 +57,13 @@ async def lifespan(app):
 
 
 app = FastAPI(title="考研背单词", version="1.0.0-full", lifespan=lifespan)
+# Added first => sits *inside* CORS, so a rejected request still carries the
+# CORS headers the browser needs to read the 403 instead of seeing a network
+# error. Order matters here: last added middleware is the outermost one.
+app.add_middleware(OriginGuard, extra_origins=DEV_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=list(DEV_ORIGINS),
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type"],
