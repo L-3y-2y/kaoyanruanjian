@@ -236,6 +236,15 @@ def main():
 
         pool = cli.call("/api/pool")
         assert pool["available"] == pool["total"], "new account must see a full pool"
+        # [3b] plan preview must be read-only and must not invent cross-book hits
+        # for an account that has never studied another book.
+        pv = cli.call("/api/plan/preview?count=18")
+        assert pv["picked"] == 18 and pv["available"] >= 18, pv
+        assert pv["mastered_elsewhere"] == 0 and pv["examples"] == [], pv
+        assert cli.call("/api/pool")["available"] == pool["available"], \
+            "preview must not consume any word"
+        print(f"[3b] plan preview OK: {pv['picked']} words, "
+              f"{pv['mastered_elsewhere']} mastered elsewhere, nothing consumed")
         plan = cli.call("/api/plan", "POST", {"count": 18})
         plan_id = plan["plan_id"]
         assert plan["cycle_count"] == 4
@@ -253,11 +262,22 @@ def main():
         # 新学词的首次复习排期在 +1 天；测试里把到期日改成今天，模拟「明天到了」。
         with transaction() as c:
             execute(c, "UPDATE `progress` SET next_due_at=CURDATE() WHERE daily_plan_id=%s AND round=5", (plan_id,))
+        # Read-only plan-ahead numbers: 18 words x 3 cards = 54, and the static
+        # estimate (5/18/22 s per sub-step) rounds up to 14 minutes.
+        st = cli.call("/api/review/stats")
+        assert st["due"] == 18 and st["steps_left"] == 54, st
+        assert st["by_step"] == [18, 0, 0], st   # all 18 are at 认识, none advanced
+        assert st["eta_minutes"] == 14, st
+        print(f"[5b] review plan-ahead: {st['due']} due / {st['steps_left']} cards "
+              f"/ ~{st['eta_minutes']} min / weak {st['weak_due']}")
         drive_rounds(cli, "review", plan_id, {"step1": 18, "step2": 18, "step3": 18})
         with transaction() as c:
             stages = one(c, "SELECT MIN(review_stage) AS mn, MAX(review_stage) AS mx "
                             "FROM `progress` WHERE daily_plan_id=%s AND round=5", (plan_id,))
         assert stages["mn"] == 1 and stages["mx"] == 1, "一轮复习三轮后 review_stage 应 0->1"
+        st2 = cli.call("/api/review/stats")
+        assert st2["due"] == 0 and st2["steps_left"] == 0, st2
+        assert st2["steps_done_today"] == 54, st2
         print("[6] 复习三轮(认识/听写/默写) -> review_stage 0->1, 下次到期 +2 天")
 
         ab = cli.call("/api/articles/batches")["batches"]
@@ -393,17 +413,56 @@ def main():
                              headers={"Origin": "null"})
         assert code == 403, f"sandboxed-iframe Origin must be rejected, got {code}"
         # Same-origin, Referer-only (Safari) and no-header clients all pass.
-        for label, hdr in (
+        # NOTE: the loop variable must NOT be called `hdr` — that name holds the
+        # second account's Cookie header and is reused by [12c].
+        for label, extra in (
             ("origin", {"Origin": BASE}),
             ("referer", {"Referer": BASE + "/index.html"}),
             ("none", {}),
         ):
-            code, _ = cli.status("/api/study/heartbeat", "POST", body=body, headers=hdr)
+            code, _ = cli.status("/api/study/heartbeat", "POST", body=body, headers=extra)
             assert code == 200, f"{label} POST must pass, got {code}"
         # GET is never blocked: a forged Origin cannot make reading fail.
         code, _ = cli.status("/api/health", headers={"Origin": "http://evil.example"})
         assert code == 200, f"safe method must not be blocked, got {code}"
         print("[12b] origin guard OK: forged Origin 403, same-origin/referer/no-header 200")
+
+        # [12c] cross-book duplicate warning. Three words the second account
+        # already mastered in 四级 must be reported by the 考研 preview, and
+        # skipped when the caller asks for it -- without blocking the plan.
+        with transaction() as c:
+            cand = query(c, """SELECT w.id FROM `word` w
+                               WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
+                               ORDER BY w.id ASC LIMIT 3""", ("% ky %",))
+            dup = [r["id"] for r in cand]
+            assert len(dup) == 3, "词库应至少有 3 个考研词"
+            execute(c, """INSERT INTO `daily_plan`
+                          (user_id, book_id, study_date, word_count, cycle_count, stage)
+                          VALUES (%s, 2, CURDATE(), %s, 1, 'memorized')""",
+                    (uid2, len(dup)))
+            other_plan = one(c, "SELECT LAST_INSERT_ID() AS id")["id"]
+            for wid in dup:
+                execute(c, """INSERT INTO `progress`
+                              (user_id, book_id, word_id, daily_plan_id, cycle_no,
+                               round, status, stage, review_stage)
+                              VALUES (%s, 2, %s, %s, 1, 5, 'done', 'mastered', 6)""",
+                        (uid2, wid, other_plan))
+        pv2 = cli2.call("/api/plan/preview?count=5", headers=hdr)
+        assert pv2["mastered_elsewhere"] == 3, pv2
+        assert pv2["examples"] and pv2["examples"][0]["book"], pv2
+        assert pv2["available_after_skip"] == pv2["available"] - 3, pv2
+        created = cli2.call("/api/plan", "POST",
+                            {"count": 5, "skip_mastered": True}, headers=hdr)
+        assert created["skipped"] == 3 and created["word_count"] == 5, created
+        with transaction() as c:
+            picked = {r["word_id"] for r in query(
+                c, "SELECT word_id FROM `progress` WHERE daily_plan_id=%s AND round=1",
+                (created["plan_id"],))}
+        assert len(picked) == 5 and not (picked & set(dup)), \
+            f"被跳过的词不应进计划：{picked & set(dup)}"
+        print(f"[12c] cross-book warning OK: preview found "
+              f"{pv2['mastered_elsewhere']} dup ({pv2['examples'][0]['book']}), "
+              f"skip kept 5 fresh words")
 
         final = snapshot()
         assert final == before, f"legacy data changed! {before} -> {final}"

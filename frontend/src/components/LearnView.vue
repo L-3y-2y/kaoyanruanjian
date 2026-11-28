@@ -18,6 +18,10 @@ const standardAnswer = ref('')
 const correctFlash = ref(false)
 let flashTimer = null
 const confirmKnown = ref(false)
+// 跨书去重：pool 预览 + 是否跳过「已在别的书背熟」的词
+const preview = ref(null)
+const skipMastered = ref(false)
+let previewTimer = null
 
 function norm(s) {
   return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ')
@@ -38,11 +42,32 @@ function onProgressChange() {
 }
 
 // 学习数量滑轴：1～100，上限不超过「未掌握池」剩余词数。
+// 勾选「跳过已背熟」时上限改为跳过后仍可学的词数。
 const maxN = computed(() => {
-  const avail = pool.value?.available
+  const avail = skipMastered.value && preview.value
+    ? preview.value.available_after_skip
+    : pool.value?.available
   return Math.max(1, Math.min(100, avail ?? 100))
 })
 watch(maxN, (m) => { if (countN.value > m) countN.value = m })
+
+// 勾了跳过、又把 N 拉到超过剩余可学词数时，直接拦住（后端也会 400）。
+const overLimit = computed(() => Boolean(
+  skipMastered.value && preview.value && countN.value > preview.value.available_after_skip))
+
+// 「这 N 个词里有多少已在别的书背熟」——只读预览，不写任何数据。
+async function loadPreview() {
+  if (state.value?.kind !== 'need_plan') { preview.value = null; return }
+  try {
+    preview.value = await api(`/api/plan/preview?count=${Number(countN.value)}`)
+  } catch {
+    preview.value = null
+  }
+}
+watch([countN, skipMastered], () => {
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = setTimeout(loadPreview, 250)
+})
 
 function resetTransient() {
   input.value = ''
@@ -65,6 +90,7 @@ async function refresh() {
   error.value = ''
   try {
     await Promise.all([loadPool(), loadLearn()])
+    await loadPreview()
   } catch (e) {
     error.value = e.message
   } finally {
@@ -78,7 +104,11 @@ async function createPlan() {
   error.value = ''
   try {
     const r = await api('/api/plan', {
-      method: 'POST', body: JSON.stringify({ count: Number(countN.value) })
+      method: 'POST',
+      body: JSON.stringify({
+        count: Number(countN.value),
+        skip_mastered: skipMastered.value
+      })
     })
     state.value = r.state
     resetTransient()
@@ -157,7 +187,10 @@ async function markKnown() {
 }
 
 onMounted(refresh)
-onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
+onBeforeUnmount(() => {
+  if (flashTimer) clearTimeout(flashTimer)
+  if (previewTimer) clearTimeout(previewTimer)
+})
 </script>
 
 <template>
@@ -178,9 +211,22 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
         <span>词库合计 <strong>{{ pool.total }}</strong></span>
         <span>今日已背 <strong>{{ store.todayLearned }}</strong></span>
       </div>
-      <div class="actions">
-        <button class="primary" :disabled="busy || !pool?.available" @click="createPlan">开始今天的学习</button>
+      <div class="skip-box" v-if="preview?.mastered_elsewhere">
+        <label class="skip-label">
+          <input type="checkbox" v-model="skipMastered" />
+          <span>
+            这 {{ preview.picked }} 个词里有 <strong>{{ preview.mastered_elsewhere }}</strong> 个已在别的书背熟
+            <template v-if="preview.examples.length">（如「{{ preview.examples[0].word }}」在《{{ preview.examples[0].book }}》）</template>
+            ——跳过它们，只学没背过的
+          </span>
+        </label>
       </div>
+      <div class="actions">
+        <button class="primary" :disabled="busy || !pool?.available || overLimit" @click="createPlan">开始今天的学习</button>
+      </div>
+      <p class="hint" v-if="overLimit">
+        勾了「跳过已背熟」后本池只剩 {{ preview.available_after_skip }} 个新词，请把 N 调到这个数以内。
+      </p>
       <p class="hint" v-if="pool?.available && pool.available < 100">未掌握池还剩 {{ pool.available }} 个新词，滑轴上限定在这里。</p>
       <p class="hint" v-if="!pool?.available">词库里没有可学的新词了，请联系管理员导入更多考研词。</p>
     </section>
@@ -292,6 +338,16 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
   background: var(--surface); font-size: 12.5px; color: var(--muted);
 }
 .pool-line strong { display: block; font-size: 16px; font-weight: 700; color: var(--ink); margin-top: 2px; }
+.skip-box {
+  margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+  border: 1px dashed var(--line-strong); background: var(--card);
+}
+.skip-label {
+  display: flex; align-items: flex-start; gap: 9px; cursor: pointer;
+  font-size: 12.5px; line-height: 1.65; color: var(--muted);
+}
+.skip-label input { margin-top: 2px; accent-color: var(--primary); flex: none; }
+.skip-label strong { color: var(--ink); font-weight: 700; }
 .range-box { margin-top: 20px; }
 .range-value { text-align: center; font-size: 15px; color: var(--muted); }
 .range-value strong { font-size: 44px; font-weight: 800; color: var(--ink); margin-right: 6px; }

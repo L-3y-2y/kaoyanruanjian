@@ -198,10 +198,15 @@ def article_cloze_check(req: QuizCheckIn, user=Depends(current_user)):
                 """UPDATE `article_cloze`
                    SET attempts=attempts+1, status=IF(%s,'passed','pending')
                    WHERE id=%s""", (int(correct), row["id"]))
-        # Every wrong attempt marks the word weak; review queue prioritises it.
+        # Every wrong attempt marks the word weak; the review queue sorts on this
+        # counter first (study_state.REVIEW_ITEM_SQL), so a word missed twice
+        # outranks one missed once. Cleared when the word clears a review stage.
+        # LEAST(...,9) caps the TINYINT: a learner can retry a pending item
+        # without limit, and 127 wrong attempts would otherwise overflow the
+        # column and turn a wrong answer into a 500.
         if not correct:
             execute(conn,
-                    """UPDATE `progress` SET cloze_wrong=1
+                    """UPDATE `progress` SET cloze_wrong=LEAST(cloze_wrong+1, 9)
                        WHERE user_id=%s AND book_id=%s AND word_id=%s AND round=5""",
                     (user["id"], book["id"], row["word_id"]))
         execute(conn,

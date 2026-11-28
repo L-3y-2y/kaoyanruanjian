@@ -181,6 +181,9 @@ def review_item_payload(row):
         "translation": row["translation"],
         "pos": row["pos"],
         "speak_text": row["word"],
+        # Set by a wrong answer in the article cloze quiz; this word is pulled
+        # to the front of the queue (see REVIEW_ITEM_SQL).
+        "weak": bool(row.get("cloze_wrong")),
     }
 
 
@@ -201,8 +204,14 @@ LIMIT 1
 # batch-level). review_round < 3 means the word is mid-review or not yet started
 # this pass; ORDER BY review_round ASC yields the batch-by-sub-step flow
 # (all "认识" first, then all "听写", then all "默写").
+#
+# cloze_wrong is the FIRST sort key on purpose: a word the learner got wrong in
+# yesterday's article fill-in is served before everything else, even before the
+# sub-step batching, because that error is the freshest evidence of a weak word.
+# It is a counter (not a flag), so a word missed three times outranks one missed
+# once; it is reset when the word clears a review stage (review_pass).
 REVIEW_ITEM_SQL = """
-SELECT p.id, p.review_stage, p.review_round, w.word, w.phonetic,
+SELECT p.id, p.review_stage, p.review_round, p.cloze_wrong, w.word, w.phonetic,
        w.translation, w.pos
 FROM `progress` p
 JOIN `word` w ON w.id = p.word_id
@@ -212,6 +221,56 @@ WHERE p.user_id=%s AND p.book_id=%s AND p.round=5 AND p.status='done'
 ORDER BY p.cloze_wrong DESC, p.review_round ASC, p.id ASC
 LIMIT 1
 """
+
+# Static per-card estimate for the "还剩 N 张卡 · 约 M 分钟" hint. A card at
+# sub-step 1 is glance-and-tap, 2 needs listening plus typing, 3 needs recall
+# plus typing. These are deliberately simple and honest: it is a rough plan-ahead
+# number, not measured telemetry, and the UI labels it as an estimate.
+STEP_SECONDS = (5, 18, 22)
+
+
+def review_summary(conn, uid, book_id):
+    """READ-ONLY plan-ahead numbers for the review page. Writes nothing.
+
+    `steps_left` counts CARDS, not words: a word that already passed 认识 costs
+    one more card, not three. This is what makes the remaining work finite even
+    though the queue itself stays a word-level `LIMIT 1` stream.
+    """
+    row = one(
+        conn,
+        """SELECT COUNT(*) AS due,
+                  SUM(p.review_round=0) AS step1,
+                  SUM(p.review_round=1) AS step2,
+                  SUM(p.review_round=2) AS step3,
+                  SUM(p.cloze_wrong>0) AS weak
+           FROM `progress` p
+           WHERE p.user_id=%s AND p.book_id=%s AND p.round=5 AND p.status='done'
+             AND p.stage='memorized' AND p.next_due_at <= CURDATE()
+             AND p.review_round < 3""",
+        (uid, book_id),
+    )
+    by_step = [int(row["step1"] or 0), int(row["step2"] or 0), int(row["step3"] or 0)]
+    # A word at review_round r still needs cards r+1..3, so a fresh word costs 3
+    # cards, one that passed 认识 costs 2, one that also passed 听写 costs 1.
+    steps_left = sum(n * (3 - i) for i, n in enumerate(by_step))
+    done_today = one(
+        conn,
+        """SELECT COUNT(*) AS c FROM `answer_log`
+           WHERE user_id=%s AND book_id=%s AND action IN
+                 ('review_known','review_unknown','review_spell')
+             AND created_at >= CURDATE()""",
+        (uid, book_id),
+    )["c"]
+    eta_seconds = sum(n * sum(STEP_SECONDS[i:]) for i, n in enumerate(by_step))
+    return {
+        "due": int(row["due"] or 0),
+        "steps_left": steps_left,
+        "steps_done_today": int(done_today or 0),
+        "by_step": by_step,
+        "weak_due": int(row["weak"] or 0),
+        # ceil to whole minutes; 0 when there is nothing left.
+        "eta_minutes": (eta_seconds + 59) // 60 if eta_seconds else 0,
+    }
 
 
 def _learn_plan(conn, uid, book_id):

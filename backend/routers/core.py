@@ -5,7 +5,7 @@
 
 import time
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import LOCAL_MODE, current_user, require_admin
@@ -18,7 +18,7 @@ from llm import (
 )
 from study_state import (
     advance_state, book_pattern, book_row, fetch_state, log_answer, norm,
-    pool_size, require_mark_done, review_fail, review_pass,
+    pool_size, require_mark_done, review_fail, review_pass, review_summary,
 )
 
 router = APIRouter()
@@ -168,6 +168,106 @@ def state(mode: str = "learn", plan_id: int | None = None,
 
 class PlanIn(BaseModel):
     count: int = Field(ge=1, le=200)
+    # 这些词在别的书里已经背熟了就跳过（本机默认不跳，行为与旧版一致）
+    skip_mastered: bool = False
+
+
+# Candidates for today's plan: unlearned words in THIS book, lowest id first.
+# `{skip}` is filled with _SKIP_MASTERED when the caller asks to avoid words
+# that are already mastered in another book.
+_CANDIDATE_SQL = """
+SELECT w.id FROM `word` w
+WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
+  AND NOT EXISTS (
+    SELECT 1 FROM `progress` p
+    WHERE p.user_id=%s AND p.book_id=%s AND p.word_id=w.id
+  )
+  {skip}
+ORDER BY w.id ASC LIMIT %s
+"""
+
+_SKIP_MASTERED = """
+  AND NOT EXISTS (
+    SELECT 1 FROM `progress` m
+    WHERE m.user_id=%s AND m.book_id<>%s AND m.word_id=w.id AND m.stage='mastered'
+  )
+"""
+
+
+def _plan_candidates(conn, uid, book, count, skip_mastered=False):
+    sql = _CANDIDATE_SQL.format(skip=_SKIP_MASTERED if skip_mastered else "")
+    if skip_mastered:
+        return query(conn, sql,
+                     (book_pattern(book), uid, book["id"], uid, book["id"], count))
+    return query(conn, sql, (book_pattern(book), uid, book["id"], count))
+
+
+def _mastered_elsewhere(conn, uid, book_id, word_ids):
+    """Of these words, which are mastered in ANOTHER book (and where).
+
+    One row per WORD: a word can be mastered in two other books at once, and
+    counting rows would overstate the number of duplicates.
+    """
+    if not word_ids:
+        return []
+    marks = ",".join(["%s"] * len(word_ids))
+    return query(
+        conn,
+        f"""SELECT w.word,
+                   GROUP_CONCAT(DISTINCT b.name ORDER BY b.id SEPARATOR '、') AS books
+            FROM `progress` p
+            JOIN `word` w ON w.id = p.word_id
+            JOIN `book` b ON b.id = p.book_id
+            WHERE p.user_id=%s AND p.book_id<>%s AND p.stage='mastered'
+              AND p.word_id IN ({marks})
+            GROUP BY w.id, w.word
+            ORDER BY w.word""",
+        (uid, book_id, *word_ids),
+    )
+
+
+def _mastered_elsewhere_count(conn, uid, book):
+    """Pool-wide count of words already mastered in another book."""
+    return one(
+        conn,
+        """SELECT COUNT(*) AS c FROM `word` w
+           WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
+             AND NOT EXISTS (
+               SELECT 1 FROM `progress` p
+               WHERE p.user_id=%s AND p.book_id=%s AND p.word_id=w.id
+             )
+             AND EXISTS (
+               SELECT 1 FROM `progress` m
+               WHERE m.user_id=%s AND m.book_id<>%s AND m.word_id=w.id
+                 AND m.stage='mastered'
+             )""",
+        (book_pattern(book), uid, book["id"], uid, book["id"]),
+    )["c"]
+
+
+@router.get("/api/plan/preview")
+def plan_preview(count: int = Query(10, ge=1, le=200),
+                 user=Depends(current_user)):
+    """What today's plan WOULD contain. Read-only — writes no rows.
+
+    Only the first `count` candidates matter, because POST /api/plan picks
+    exactly those; counting the overlap over the whole pool would overstate it.
+    """
+    uid = user["id"]
+    with transaction() as conn:
+        book = book_row(conn, user["book_id"])
+        available = pool_size(conn, uid, book)
+        picked = _plan_candidates(conn, uid, book, count)
+        hits = _mastered_elsewhere(conn, uid, book["id"], [r["id"] for r in picked])
+        skip_count = _mastered_elsewhere_count(conn, uid, book)
+        return {
+            "count": count,
+            "available": available,
+            "picked": len(picked),
+            "mastered_elsewhere": len(hits),
+            "examples": [{"word": h["word"], "book": h["books"]} for h in hits[:5]],
+            "available_after_skip": max(0, available - int(skip_count)),
+        }
 
 
 @router.post("/api/plan")
@@ -185,29 +285,30 @@ def create_plan(req: PlanIn, user=Depends(current_user)):
             raise HTTPException(status_code=409,
                                 detail=f"今天在「{book['name']}」已经建过学习计划了")
         available = pool_size(conn, uid, book)
-        if req.count > available:
-            raise HTTPException(
-                status_code=400,
-                detail=f"未掌握池只剩 {available} 个词，请减少 N 或联系管理员导入词库",
-            )
-        words = query(
-            conn,
-            """SELECT id FROM `word` w
-               WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
-                 AND NOT EXISTS (
-                   SELECT 1 FROM `progress` p
-                   WHERE p.user_id=%s AND p.book_id=%s AND p.word_id=w.id
-                 )
-               ORDER BY w.id ASC LIMIT %s""",
-            (book_pattern(book), uid, book["id"], req.count),
-        )
-        cycle_count = (req.count + 4) // 5
+        skip_count = _mastered_elsewhere_count(conn, uid, book) if req.skip_mastered else 0
+        usable = available - int(skip_count)
+        if req.count > usable:
+            if req.skip_mastered and skip_count:
+                detail = (f"跳过其他书已背熟的 {skip_count} 个词后只剩 {usable} 个新词，"
+                          "请把 N 调小，或关掉「跳过已背熟」")
+            else:
+                detail = f"未掌握池只剩 {available} 个词，请减少 N 或联系管理员导入词库"
+            raise HTTPException(status_code=400, detail=detail)
+        words = _plan_candidates(conn, uid, book, req.count, req.skip_mastered)
+        skipped = 0
+        if req.skip_mastered:
+            # Count the words actually dropped, not a length difference: skipping
+            # 3 from the front pulls 3 more in, so both lists stay `count` long.
+            plain = _plan_candidates(conn, uid, book, req.count)
+            skipped = len(_mastered_elsewhere(
+                conn, uid, book["id"], [r["id"] for r in plain]))
+        cycle_count = (len(words) + 4) // 5
         execute(
             conn,
             """INSERT INTO `daily_plan`
                (user_id, book_id, study_date, word_count, cycle_count, stage)
                VALUES (%s, %s, CURDATE(), %s, %s, 'learning')""",
-            (uid, book["id"], req.count, cycle_count),
+            (uid, book["id"], len(words), cycle_count),
         )
         plan_id = one(conn, "SELECT LAST_INSERT_ID() AS id")["id"]
         rows = [
@@ -225,7 +326,8 @@ def create_plan(req: PlanIn, user=Depends(current_user)):
         return {
             "plan_id": plan_id,
             "study_date": str(one(conn, "SELECT CURDATE() AS d")["d"]),
-            "word_count": req.count,
+            "word_count": len(words),
+            "skipped": skipped,
             "cycle_count": cycle_count,
             "book_id": book["id"],
             "book_name": book["name"],
@@ -387,17 +489,15 @@ def answer(req: AnswerIn, user=Depends(current_user)):
 
 @router.get("/api/review/stats")
 def review_stats(user=Depends(current_user)):
-    """Ebbinghaus review stats: due-now / in-pool / mastered counts."""
+    """Ebbinghaus review stats: due-now / in-pool / mastered + how much is left.
+
+    The queue itself stays a word-level `LIMIT 1` stream (that is the right shape
+    for "show me the next thing"); these are read-only aggregates layered on top
+    so the learner can see the size of today's work before starting.
+    """
     uid = user["id"]
     with transaction() as conn:
         book = book_row(conn, user["book_id"])
-        due = one(
-            conn,
-            """SELECT COUNT(*) AS c FROM `progress`
-               WHERE user_id=%s AND book_id=%s AND round=5 AND status='done'
-                 AND stage='memorized' AND next_due_at <= CURDATE()""",
-            (uid, book["id"]),
-        )["c"]
         pool = one(
             conn,
             """SELECT COUNT(*) AS c FROM `progress`
@@ -411,5 +511,6 @@ def review_stats(user=Depends(current_user)):
                WHERE user_id=%s AND book_id=%s AND stage='mastered'""",
             (uid, book["id"]),
         )["c"]
-        return {"due": int(due), "pool": int(pool), "mastered": int(mastered),
-                "book_id": book["id"], "book_name": book["name"]}
+        summary = review_summary(conn, uid, book["id"])
+        return {"due": summary["due"], "pool": int(pool), "mastered": int(mastered),
+                **summary, "book_id": book["id"], "book_name": book["name"]}

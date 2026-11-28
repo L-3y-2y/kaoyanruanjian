@@ -135,11 +135,19 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
         <div class="stat"><strong>{{ stats.pool }}</strong><span>复习池中</span></div>
         <div class="stat"><strong>{{ stats.mastered }}</strong><span>已背熟</span></div>
       </div>
+      <p class="review-plan" v-if="stats.steps_left">
+        还剩 <strong>{{ stats.steps_left }}</strong> 张卡 · 约 <strong>{{ stats.eta_minutes }}</strong> 分钟
+        <span v-if="stats.weak_due" class="weak-note">· 其中 {{ stats.weak_due }} 个在短文填空里错过，排在最前</span>
+      </p>
+      <p class="review-plan muted" v-else-if="stats.steps_done_today">
+        今天的到期词已经过完（{{ stats.steps_done_today }} 张卡），明天按间隔继续。
+      </p>
     </section>
 
     <section v-if="state?.kind === 'review'" class="card quiz">
       <div class="quiz-head">
         <span class="round">{{ subStepLabel }}</span>
+        <span v-if="state.weak" class="weak-chip">短文填空错过 · 优先</span>
         <span class="muted">{{ progressText }}</span>
         <button class="known-btn" :disabled="busy" @click="confirmKnown = true">熟知 · 跳过</button>
       </div>
@@ -196,3 +204,13 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
     @cancel="confirmKnown = false"
   />
 </template>
+
+<style scoped>
+.review-plan { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
+.review-plan strong { color: var(--ink); font-weight: 700; }
+.weak-note { color: var(--primary-deep); }
+.weak-chip {
+  font-size: 11.5px; font-weight: 700; padding: 3px 9px; border-radius: 99px;
+  background: var(--primary-soft); color: var(--primary-deep); white-space: nowrap;
+}
+</style>
