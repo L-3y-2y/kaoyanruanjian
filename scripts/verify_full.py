@@ -264,6 +264,33 @@ def main():
         assert stats["pool"] == 18, "学完 5 轮后 18 个词都应进入复习池"
         print("[5] R1-R5 done -> memorized + 进复习池(18 词)")
 
+        # [5d] Post-learning example cloze: fresh sentences, answer server-only.
+        clz = cli.call(f"/api/learn/cloze?plan_id={plan_id}")
+        assert clz["total"] >= 1 and clz["total"] == len(clz["items"]), clz
+        assert all("answer" not in it and "translation" not in it
+                   for it in clz["items"]), "answer/translation must not leave the server"
+        assert all("_" in it["sentence"] for it in clz["items"]), clz
+        clz_again = cli.call(f"/api/learn/cloze?plan_id={plan_id}")
+        assert [x["id"] for x in clz_again["items"]] == [x["id"] for x in clz["items"]], \
+            "refresh must reuse the same sentences, not regenerate"
+        first = clz["items"][0]
+        right = scalar(
+            "SELECT w.word AS v FROM `learn_cloze` c JOIN `word` w ON w.id=c.word_id "
+            "WHERE c.id=%s", (first["id"],))["v"]
+        bad = cli.call("/api/learn/cloze/check", "POST",
+                       {"item_id": first["id"], "value": "__definitely_wrong__"})
+        assert bad["correct"] is False and bad["weak"] is True and bad["done"] == 0, bad
+        good = cli.call("/api/learn/cloze/check", "POST",
+                        {"item_id": first["id"], "value": right})
+        assert good["correct"] is True and good["answer"] == right, good
+        assert good["done"] == 1 and good["total"] == clz["total"], good
+        repeat = cli.call("/api/learn/cloze/check", "POST",
+                          {"item_id": first["id"], "value": right})
+        assert repeat["correct"] is True and repeat["done"] is None, \
+            "an already-passed item must be idempotent"
+        print(f"[5d] example cloze: {clz['total']} fresh masked sentences, "
+              "server-only answers, wrong->weak, correct->passed")
+
         # [5c] A finished batch must not block another one on the same date.
         again = cli.call("/api/plan", "POST", {"count": 3})
         assert again["word_count"] == 3 and again["state"]["kind"].startswith("r"), again

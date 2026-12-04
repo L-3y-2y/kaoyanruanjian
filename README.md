@@ -217,7 +217,7 @@ Navicat 里那个只显示自己库的连接 → `kaoyanruanjian`：
 - `user` / `admin` / `user_session` 账号与会话
 - `article` / `article_word` 短文与释义快照 · `question` 阅读题目
 
-> 早期版本遗留的 `checkins / learn_cloze / study_tasks / subjects / word_scene` 五张表与本软件现行功能无关（代码里已无任何引用），**没有自动删除**（避免误伤数据）。`schema.sql` 只定义 16 张表，库里会显示 21 张就是这个原因。要清理请手动跑 `backend\.venv\Scripts\python.exe scripts\drop_legacy_tables.py`（默认只打印，加 `--yes` 才真删）。
+> 早期版本遗留的 `checkins / study_tasks / subjects / word_scene` 四张表与本软件现行功能无关，**没有自动删除**（避免误伤数据）。`learn_cloze` 曾被列入死表，现已被「五轮学完后的例句填空」重新启用，`schema.sql` 定义 17 张表，库里会显示 21 张就是这个原因。要清理请手动跑 `backend\.venv\Scripts\python.exe scripts\drop_legacy_tables.py`（默认只打印，加 `--yes` 才真删）。
 
 ---
 

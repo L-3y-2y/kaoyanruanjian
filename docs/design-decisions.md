@@ -588,3 +588,25 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 处理方式：`db.py` 启动时把 `uk_user_book_date` 降级为普通索引 `idx_user_book_date`（`_demote_unique()` 幂等），`schema.sql` 新库直接声明普通索引；`_learn_plan()` 仍优先取最新的 `stage='learning'` 批次，老批次留在库里继续供复习队列使用。`pool_size()` 用 `NOT EXISTS progress` 判定未学池，所以第二批不会选到第一批的词——`[5c]` 断言了两批词集不相交，未完成批次仍返回 409。
 
 不设当日总量上限：用户没要求，且每次追加都要重新滑轴点确认，不存在误触刷量的路径。
+
+---
+
+## 36. 例句填空回到学习完成卡片（2026-12-04）
+
+例句填空这条线走过四轮：c15f3ee 首次加在学习完成卡片 → fa4f54f 改成今日必经关卡 → a786af2 并入短文 → 现在用户要求"五轮学习后再加上"，落点回到完成卡片。
+
+### 36.1 复用遗留表，不另起炉灶
+
+`fa4f54f` 建的 `learn_cloze` 表在 a786af2 后被当作死表（文档 §29 因此写"16 定义 / 21 现存"），但表还在库里且数据为空，列名是 `daily_plan_id`。两个选择：新建一张 `example_cloze` 表，或复用老表。选后者：`schema.sql` 恢复老表定义（原列名、原索引名），代码全部按 `daily_plan_id` 写，现有安装零迁移。
+
+代价是 `scripts/drop_legacy_tables.py` 的 `LEGACY` 名单必须同步删掉 `learn_cloze`——否则用户跑清理会把正在用的表删了。这是复用遗留表最容易漏掉的一步，已在脚本头部写明。
+
+### 36.2 与文章页语境填空保持同一套护栏
+
+新接口 `GET/POST /api/learn/cloze` 不另写生成与判分：`scenario.build_items()` 现写新句并挖空，`word_forms()` 接受词形变化，`cloze_wrong=LEAST(+1,9)` 标记薄弱词驱动次日复习，答案留在服务端不下发、翻译也不下发（延续 6fa8c60"不给中文提示"的决定）。LLM 生成放在事务外，和文章页一样避免长调用占池连接。
+
+用 `daily_plan_id` 而不是"最近一批"来取词，是为了和同日多批次共存：第二批建好后 state 会切到 r1，第一批的例句填空仍按自己的 plan_id 可取、可答。
+
+### 36.3 自检抓到的两次 500
+
+`verify_full.py` 的 `[5d]` 抓到两处：表列名不匹配（`plan_id` vs `daily_plan_id`），以及 `SELECT DISTINCT` 的 `ORDER BY p.word_id` 列不在 SELECT 列表里——MySQL 8 严格模式直接拒绝（`3065`）。改成 `ORDER BY word_id`（别名在 SELECT 列表内）即可。这类错误单测和 py_compile 都发现不了，必须跑真库端到端。
