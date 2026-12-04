@@ -16,6 +16,21 @@ const activeWordArticle = ref(null)
 const cloze = ref({})
 // Reveal is per-view only: click to mark, refresh/leave to reset.
 const shown = ref({})
+const playState = ref('idle')
+const playMsg = ref('')
+function speak(text) {
+  playState.value = 'playing'
+  playMsg.value = ''
+  playWord(text, (state, message) => {
+    playState.value = state
+    playMsg.value = message || ''
+  })
+}
+function playLabel(base) {
+  if (playState.value === 'playing') return '播放中…'
+  if (playState.value === 'error') return '播放失败 · 重试'
+  return base
+}
 
 async function loadBatches() {
   batches.value = (await api('/api/articles/batches')).batches
@@ -227,7 +242,8 @@ onMounted(async () => {
         <button class="close" @click="activeWord = null">×</button>
         <div class="meaning-title">{{ activeWord.surface }} · {{ activeWord.translation || '（该词暂无释义快照）' }}</div>
         <p class="muted small">{{ activeWord.pos }} {{ activeWord.phonetic }}</p>
-        <button class="ghost" @click="playWord(activeWord.surface)">播放读音</button>
+        <button class="ghost" @click="speak(activeWord.surface)">{{ playLabel('播放读音') }}</button>
+        <p v-if="playMsg" class="hint">{{ playMsg }}</p>
         <button class="ghost" @click="openChat({ source_type: 'article', source_id: activeWordArticle, title: '词义追问 · ' + activeWord.surface })">问 AI · 追问这个词</button>
         <p class="hint">{{ activeWord.is_target ? '这是今日所学词的释义快照。' : '该释义来自内置词典。' }}</p>
       </div>

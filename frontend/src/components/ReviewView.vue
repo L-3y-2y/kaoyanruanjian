@@ -15,6 +15,9 @@ const revealed = ref(false)
 const correctFlash = ref(false)
 let flashTimer = null
 const confirmKnown = ref(false)
+// 发音失败要在按钮旁给出可见原因，不能只是没声音。
+const playState = ref('idle')
+const playMsg = ref('')
 
 const subStepLabel = computed(() => {
   const s = state.value?.sub_step
@@ -26,10 +29,26 @@ const progressText = computed(() => {
   return `第 ${(s.review_stage || 0) + 1} 次复习`
 })
 
+function speak(text) {
+  playState.value = 'playing'
+  playMsg.value = ''
+  playWord(text, (state, message) => {
+    playState.value = state
+    playMsg.value = message || ''
+  })
+}
+function playLabel(base) {
+  if (playState.value === 'playing') return '播放中…'
+  if (playState.value === 'error') return '播放失败 · 重试'
+  return base
+}
+
 function resetTransient() {
   input.value = ''
   shownAnswer.value = ''
   revealed.value = false
+  playState.value = 'idle'
+  playMsg.value = ''
 }
 function onInput() {
   if (shownAnswer.value) shownAnswer.value = ''
@@ -153,13 +172,14 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
       </div>
 
       <div v-if="correctFlash" class="correct-flash">✓ 默写正确，做得好！</div>
+      <p class="speak-hint" v-if="playMsg">{{ playMsg }}</p>
 
       <template v-if="state.sub_step === 1">
         <div class="word-big">{{ state.word }}</div>
         <div class="reveal" v-if="revealed">
           <span class="phonetic">{{ state.phonetic || '' }}</span>
           <span>{{ state.pos || '' }} {{ state.translation }}</span>
-          <button class="ghost" @click="playWord(state.speak_text)">播放读音</button>
+          <button class="ghost" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         </div>
         <div class="actions">
           <button v-if="!revealed" :disabled="busy" @click="submit({ action: 'r_unknown' })">不认识</button>
@@ -170,7 +190,7 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
 
       <template v-else-if="state.sub_step === 2">
         <p class="prompt">听读音，默写这个单词</p>
-        <button class="ghost speak" @click="playWord(state.speak_text)">播放读音（可重播）</button>
+        <button class="ghost speak" @click="speak(state.speak_text)">{{ playLabel('播放读音（可重播）') }}</button>
         <input v-model="input" @input="onInput" @keyup.enter="submit({ action: 'r_spell', value: input })"
                autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="默写英文单词" />
         <div class="actions"><button class="primary" :disabled="busy" @click="submit({ action: 'r_spell', value: input })">提交</button></div>
@@ -206,6 +226,10 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
 </template>
 
 <style scoped>
+.speak-hint {
+  margin: 8px 0 4px; text-align: center; font-size: 12.5px;
+  color: var(--danger, #c0392b); line-height: 1.5;
+}
 .review-plan { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
 .review-plan strong { color: var(--ink); font-weight: 700; }
 .weak-note { color: var(--primary-deep); }

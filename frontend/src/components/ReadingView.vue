@@ -14,6 +14,21 @@ const subjective = reactive({})
 const shown = reactive({})
 const activeWord = ref(null)
 const revealBusy = ref(false)
+const playState = ref('idle')
+const playMsg = ref('')
+function speak(text) {
+  playState.value = 'playing'
+  playMsg.value = ''
+  playWord(text, (state, message) => {
+    playState.value = state
+    playMsg.value = message || ''
+  })
+}
+function playLabel(base) {
+  if (playState.value === 'playing') return '播放中…'
+  if (playState.value === 'error') return '播放失败 · 重试'
+  return base
+}
 
 async function loadWeeks() {
   const r = await api('/api/reading/weeks')
@@ -173,7 +188,8 @@ onMounted(async () => {
             <button class="close" @click="activeWord = null">×</button>
             <div class="meaning-title">{{ activeWord.surface }} · {{ activeWord.translation || '（暂无释义）' }}</div>
             <p class="muted small" v-if="activeWord.phonetic">{{ activeWord.phonetic }}</p>
-            <button class="ghost" @click="playWord(activeWord.surface)">播放读音</button>
+            <button class="ghost" @click="speak(activeWord.surface)">{{ playLabel('播放读音') }}</button>
+            <p v-if="playMsg" class="hint">{{ playMsg }}</p>
             <p class="hint">{{ activeWord.is_target ? '这是本周所学词的释义快照。' : '该释义来自内置词典。' }}</p>
           </div>
 
