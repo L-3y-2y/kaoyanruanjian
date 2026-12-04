@@ -30,6 +30,56 @@ const playState = ref('idle')
 const playMsg = ref('')
 // R1「认识」后先停在本卡展示汉语，点「下一个词」才推进。
 const pendingNext = ref(null)
+// 五轮学完后的例句填空：答案只在服务端，前端只拿到挖空句子。
+const cloze = ref({ items: [], done: 0, total: 0, complete: false })
+const clozeAnswers = ref({})
+const clozeFeedback = ref({})
+const clozeBusy = ref(false)
+const clozeLoading = ref(false)
+
+async function loadCloze(planId) {
+  if (!planId) { cloze.value = { items: [], done: 0, total: 0, complete: false }; return }
+  clozeLoading.value = true
+  try {
+    cloze.value = await api(`/api/learn/cloze?plan_id=${planId}`)
+    clozeAnswers.value = {}
+    clozeFeedback.value = {}
+  } catch {
+    cloze.value = { items: [], done: 0, total: 0, complete: false }
+  } finally {
+    clozeLoading.value = false
+  }
+}
+
+async function checkCloze(item) {
+  if (clozeBusy.value || item.status === 'passed') return
+  const value = String(clozeAnswers.value[item.id] || '').trim()
+  if (!value) return
+  clozeBusy.value = true
+  try {
+    const r = await api('/api/learn/cloze/check', {
+      method: 'POST',
+      body: JSON.stringify({ item_id: item.id, value })
+    })
+    cloze.value.items = cloze.value.items.map(x =>
+      x.id === item.id ? { ...x, status: r.correct ? 'passed' : x.status, attempts: x.attempts + 1 } : x)
+    cloze.value.done = r.done ?? cloze.value.done
+    cloze.value.total = r.total ?? cloze.value.total
+    cloze.value.complete = r.total != null && r.done === r.total
+    clozeFeedback.value = { ...clozeFeedback.value,
+      [item.id]: r.correct ? 'ok' : (r.weak ? 'weak' : 'bad') }
+    if (r.correct) clozeAnswers.value = {}
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    clozeBusy.value = false
+  }
+}
+
+watch(() => state.value?.kind, (kind) => {
+  if (kind === 'learning_done') loadCloze(state.value?.plan_id)
+  else cloze.value = { items: [], done: 0, total: 0, complete: false }
+})
 
 function norm(s) {
   return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ')
@@ -289,6 +339,28 @@ onBeforeUnmount(() => {
     <section v-else-if="state?.kind === 'learning_done'" class="card done">
       <h2>这一批的 {{ state.word_count }} 个词已学完<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
       <p>五轮全部通过，已进入复习池，之后会按遗忘曲线（1/2/4/7/15/30 天）自动安排复习。</p>
+      <div class="cloze-box">
+        <h3>例句填空 · 在语境里再用一次</h3>
+        <p class="muted small">每个词都现写一句新例句，答案只在服务端。填错会标记薄弱词，明天复习优先安排。</p>
+        <p v-if="clozeLoading" class="muted small">正在写例句…</p>
+        <p v-if="!clozeLoading && !cloze.items.length" class="muted small">这一批暂时没有可练习的词。</p>
+        <div v-for="(q, qi) in cloze.items" :key="q.id" class="question">
+          <p class="example-sentence">{{ qi + 1 }}. {{ q.sentence }}</p>
+          <div class="answer-row">
+            <input v-model="clozeAnswers[q.id]" :disabled="clozeBusy || q.status === 'passed'"
+                   placeholder="填入挖空的英文单词" @keyup.enter="checkCloze(q)" />
+            <button class="primary" :disabled="clozeBusy || q.status === 'passed' || !clozeAnswers[q.id]"
+                    @click="checkCloze(q)">检查</button>
+          </div>
+          <p v-if="clozeFeedback[q.id] === 'ok'" class="ok-note">✓ 填对了，记得牢</p>
+          <p v-if="clozeFeedback[q.id] === 'bad'" class="bad-note">✗ 再想想（大小写不敏感）</p>
+          <p v-if="clozeFeedback[q.id] === 'weak'" class="bad-note">✗ 已标记薄弱，明天复习优先安排，继续重试</p>
+        </div>
+        <div class="actions" v-if="cloze.items.length">
+          <span class="chip">已填对 {{ cloze.done }} / {{ cloze.total }}</span>
+          <span v-if="cloze.complete" class="ok-note">语境巩固完成</span>
+        </div>
+      </div>
       <p class="muted">还想继续？可以再从没学过的词里挑一批；也可以去短文里看这些词在语境中的意思。</p>
       <div class="actions">
         <button class="primary" :disabled="!pool?.available" @click="startAnother">再背一批新词</button>
@@ -457,4 +529,17 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   color: var(--muted);
 }
+.cloze-box {
+  margin: 22px 0; padding-top: 18px; border-top: 1px dashed var(--line-strong);
+}
+.cloze-box h3 { margin-bottom: 6px; }
+.example-sentence {
+  font-size: 16px; line-height: 1.7; font-weight: 600;
+  margin: 10px 0; padding: 12px 14px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--card); color: var(--ink);
+}
+.answer-row { display: flex; gap: 10px; align-items: stretch; }
+.answer-row input { flex: 1; min-width: 0; }
+.answer-row button { flex: none; }
+.question { margin-bottom: 18px; }
 </style>
