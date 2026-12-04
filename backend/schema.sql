@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS `daily_plan` (
   `last_review_at` TIMESTAMP NULL,
   `created_at`     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at`     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  UNIQUE KEY `uk_user_book_date` (`user_id`, `book_id`, `study_date`),
+  KEY `idx_user_book_date` (`user_id`, `book_id`, `study_date`),
   INDEX `idx_study_date` (`study_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

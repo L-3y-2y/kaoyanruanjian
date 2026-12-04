@@ -380,6 +380,23 @@ def _rebuild_unique(cur, table, old_name, new_name, columns):
     )
 
 
+def _demote_unique(cur, table, old_name, index_name):
+    """Turn a UNIQUE key into a plain index of the same columns.
+
+    One book may now hold several study batches on the same date, so the
+    per-day uniqueness has to go. Kept as a plain index for the same lookups.
+    Idempotent: fresh installs already declare the plain index in schema.sql.
+    """
+    cols = _index_columns(cur, table, old_name)
+    if not cols:
+        return
+    cur.execute(f"ALTER TABLE `{table}` DROP INDEX `{old_name}`")
+    if _index_columns(cur, table, index_name):
+        cur.execute(f"ALTER TABLE `{table}` DROP INDEX `{index_name}`")
+    col_sql = ",".join(f"`{c}`" for c in cols)
+    cur.execute(f"ALTER TABLE `{table}` ADD INDEX `{index_name}` ({col_sql})")
+
+
 def ensure_indexes(cur):
     """Idempotent UNIQUE indexes added after stage 1~3 shipped.
 
@@ -403,8 +420,9 @@ def ensure_indexes(cur):
 
     # Multi-book shelves: widen uniqueness so one word can be studied
     # independently in each book, and one week can hold an article per book.
-    _rebuild_unique(cur, "daily_plan", "uk_user_date", "uk_user_book_date",
-                    ("user_id", "book_id", "study_date"))
+    # A finished batch no longer blocks another one on the same day: keep the
+    # lookup path but drop the one-plan-per-day constraint.
+    _demote_unique(cur, "daily_plan", "uk_user_book_date", "idx_user_book_date")
     _rebuild_unique(cur, "progress", "uk_user_word_round",
                     "uk_user_book_word_round",
                     ("user_id", "book_id", "word_id", "round"))

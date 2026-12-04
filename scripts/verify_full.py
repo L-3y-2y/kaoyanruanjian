@@ -157,6 +157,11 @@ def drive_rounds(cli, mode, plan_id, expected):
                        else {"action": "r_spell", "value": spelling(pid)})
         result = cli.call("/api/answer", "POST", {"progress_id": pid, **payload})
         assert result["duplicate"] is False, "duplicate-submit guard tripped unexpectedly"
+        if mode == "learn" and r == 1:
+            assert result.get("stay_on_card") is True, \
+                "R1 认识 must hold the card so the learner can read the Chinese"
+            assert result["state"] and result["state"].get("progress_id") != pid, \
+                "stay_on_card still advances the committed word"
     for kind, want in expected.items():
         assert counts.get(kind, 0) == want, f"{kind}: {counts.get(kind, 0)} != {want}"
     print(f"  [{mode}] per-round counts: {counts}")
@@ -258,6 +263,24 @@ def main():
         stats = cli.call("/api/review/stats")
         assert stats["pool"] == 18, "学完 5 轮后 18 个词都应进入复习池"
         print("[5] R1-R5 done -> memorized + 进复习池(18 词)")
+
+        # [5c] A finished batch must not block another one on the same date.
+        again = cli.call("/api/plan", "POST", {"count": 3})
+        assert again["word_count"] == 3 and again["state"]["kind"].startswith("r"), again
+        with transaction() as c:
+            first_words = {r["word_id"] for r in query(
+                c, "SELECT word_id FROM `progress` WHERE daily_plan_id=%s AND round=1",
+                (plan_id,))}
+            again_words = {r["word_id"] for r in query(
+                c, "SELECT word_id FROM `progress` WHERE daily_plan_id=%s AND round=1",
+                (again["plan_id"],))}
+        assert len(again_words) == 3 and not (again_words & first_words), \
+            f"第二批不能和第一批重复：{again_words & first_words}"
+        # An unfinished batch still blocks a third one.
+        code, _ = cli.status("/api/plan", "POST", {"count": 1})
+        assert code == 409, f"unfinished batch must return 409, got {code}"
+        print(f"[5c] second batch same day OK: plan {again['plan_id']}, "
+              "3 fresh words; unfinished batch still 409")
 
         # 新学词的首次复习排期在 +1 天；测试里把到期日改成今天，模拟「明天到了」。
         with transaction() as c:

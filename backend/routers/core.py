@@ -275,15 +275,28 @@ def create_plan(req: PlanIn, user=Depends(current_user)):
     uid = user["id"]
     with transaction() as conn:
         book = book_row(conn, user["book_id"])
+        # Only an unfinished batch blocks a new one. Once the last batch is
+        # finalized it moves out of 'learning', so the learner can pick another
+        # set of fresh words from the unstudied pool the same day. Existing
+        # batches stay in place and keep feeding the review queue.
         existing = one(
             conn,
             """SELECT id FROM `daily_plan`
-               WHERE user_id=%s AND book_id=%s AND study_date=CURDATE()""",
+               WHERE user_id=%s AND book_id=%s AND study_date=CURDATE()
+                 AND stage='learning'
+               ORDER BY id DESC LIMIT 1""",
             (uid, book["id"]),
         )
         if existing:
-            raise HTTPException(status_code=409,
-                                detail=f"今天在「{book['name']}」已经建过学习计划了")
+            pending = one(
+                conn,
+                """SELECT COUNT(*) AS c FROM `progress`
+                   WHERE daily_plan_id=%s AND status='pending'""",
+                (existing["id"],),
+            )["c"]
+            if pending:
+                raise HTTPException(status_code=409,
+                                    detail="上一批还没学完，先走完当前这批再选新词")
         available = pool_size(conn, uid, book)
         skip_count = _mastered_elsewhere_count(conn, uid, book) if req.skip_mastered else 0
         usable = available - int(skip_count)
@@ -347,6 +360,7 @@ def _answer_learn(conn, uid, p, req):
     result = {
         "duplicate": False, "correct": None, "answer": None,
         "reveal": False, "standard_answer": None, "state": None,
+        "stay_on_card": False,
     }
     r, action = p["round"], req.action
     if r == 1 and action == "unknown":
@@ -361,6 +375,9 @@ def _answer_learn(conn, uid, p, req):
         require_mark_done(conn, p["id"])
         log_answer(conn, uid, p, "known", correct=1)
         result["correct"] = True
+        # The word is already committed, but hold on this card so the learner
+        # can check the Chinese meaning they just claimed to know.
+        result["stay_on_card"] = True
 
     elif r in (2, 3, 5) and action == "spell":
         if norm(req.value) == norm(p["spelling"]):
@@ -408,7 +425,7 @@ def _answer_review(conn, uid, p, req):
     result = {
         "duplicate": False, "correct": None, "answer": None,
         "reveal": False, "standard_answer": None, "state": None,
-        "passed": False, "mastered": False,
+        "stay_on_card": False, "passed": False, "mastered": False,
     }
     rr = int(p["review_round"] or 0)
     action = req.action
@@ -482,6 +499,7 @@ def answer(req: AnswerIn, user=Depends(current_user)):
         result = {
             "duplicate": True, "correct": None, "answer": None,
             "reveal": False, "standard_answer": None, "state": None,
+            "stay_on_card": False,
         }
         result["state"] = fetch_state(conn, uid, "learn", p["book_id"])
         return result
