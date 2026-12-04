@@ -20,6 +20,7 @@ from study_state import (
     advance_state, book_pattern, book_row, fetch_state, log_answer, norm,
     pool_size, require_mark_done, review_fail, review_pass, review_summary,
 )
+import scenario as scenario_service
 
 router = APIRouter()
 
@@ -503,6 +504,158 @@ def answer(req: AnswerIn, user=Depends(current_user)):
         }
         result["state"] = fetch_state(conn, uid, "learn", p["book_id"])
         return result
+
+
+class LearnClozeCheckIn(BaseModel):
+    item_id: int
+    value: str = ""
+
+
+def _learn_cloze_candidates(conn, user, book, plan_id):
+    """Words of a just-finished batch, with past sentences to avoid reusing."""
+    words = query(
+        conn,
+        """SELECT DISTINCT w.id AS word_id, w.word, w.pos, w.translation
+           FROM `progress` p JOIN `word` w ON w.id=p.word_id
+           WHERE p.user_id=%s AND p.book_id=%s AND p.daily_plan_id=%s
+             AND p.round=5
+           ORDER BY word_id LIMIT 5""",
+        (user["id"], book["id"], plan_id),
+    )
+    if not words:
+        return []
+    marks = ",".join(["%s"] * len(words))
+    past = query(
+        conn,
+        f"""SELECT word_id, sentence FROM `word_example`
+            WHERE book_id=%s AND word_id IN ({marks}) ORDER BY id DESC""",
+        (book["id"], *[w["word_id"] for w in words]),
+    )
+    by_word = {}
+    for r in past:
+        by_word.setdefault(r["word_id"], []).append(r["sentence"])
+    return [{
+        "word_id": w["word_id"], "word": w["word"], "pos": w["pos"] or "",
+        "translation": w["translation"] or "", "kind": "learn",
+        "avoid": [scenario_service.mask_sentence(s, w["word"])
+                  for s in by_word.get(w["word_id"], [])[:6]],
+    } for w in words]
+
+
+def _learn_cloze_payload(conn, user, plan_id):
+    rows = query(
+        conn,
+        """SELECT id, sentence, status, attempts FROM `learn_cloze`
+           WHERE user_id=%s AND book_id=%s AND daily_plan_id=%s ORDER BY id""",
+        (user["id"], user["book_id"], plan_id),
+    )
+    items = [{
+        "id": r["id"], "sentence": r["sentence"], "status": r["status"],
+        "attempts": int(r["attempts"] or 0),
+    } for r in rows]
+    passed = sum(1 for r in rows if r["status"] == "passed")
+    return {"items": items, "done": passed, "total": len(rows),
+            "complete": bool(rows) and passed == len(rows)}
+
+
+@router.get("/api/learn/cloze")
+def learn_cloze(plan_id: int, user=Depends(current_user)):
+    """Post-learning example cloze. Answer stays server-side; translation is not sent."""
+    with transaction() as conn:
+        book = book_row(conn, user["book_id"])
+        plan = one(
+            conn,
+            """SELECT id FROM `daily_plan`
+               WHERE id=%s AND user_id=%s AND book_id=%s""",
+            (plan_id, user["id"], book["id"]),
+        )
+        if not plan:
+            raise HTTPException(status_code=404, detail="找不到这一批学习计划")
+        ready = one(
+            conn,
+            """SELECT COUNT(*) AS c FROM `learn_cloze`
+               WHERE user_id=%s AND daily_plan_id=%s""",
+            (user["id"], plan_id),
+        )["c"]
+        candidates = [] if ready else _learn_cloze_candidates(conn, user, book, plan_id)
+
+    # LLM work runs outside any transaction, same as the article quiz.
+    if candidates:
+        items = scenario_service.build_items(candidates, book, workers=3)
+        with transaction() as conn:
+            for it in items:
+                execute(
+                    conn,
+                    """INSERT IGNORE INTO `learn_cloze`
+                       (user_id, book_id, daily_plan_id, word_id, sentence,
+                        translation, answer)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                    (user["id"], book["id"], plan_id, it["word_id"],
+                     it["sentence"], it["translation"], it["answer"]),
+                )
+                nxt = one(
+                    conn,
+                    """SELECT IFNULL(MAX(seq),0)+1 AS n FROM `word_example`
+                       WHERE word_id=%s AND book_id=%s""",
+                    (it["word_id"], book["id"]),
+                )["n"]
+                execute(
+                    conn,
+                    """INSERT IGNORE INTO `word_example`
+                       (word_id, book_id, seq, sentence, translation, source)
+                       VALUES (%s,%s,%s,%s,%s,'learn_cloze')""",
+                    (it["word_id"], book["id"], nxt, it["raw"],
+                     it["translation"]),
+                )
+
+    with transaction() as conn:
+        return _learn_cloze_payload(conn, user, plan_id)
+
+
+@router.post("/api/learn/cloze/check")
+def learn_cloze_check(req: LearnClozeCheckIn, user=Depends(current_user)):
+    """Grade one example fill-in; a wrong answer flags the word for review."""
+    with transaction() as conn:
+        book = book_row(conn, user["book_id"])
+        row = one(
+            conn,
+            """SELECT c.*, w.word AS answer FROM `learn_cloze` c
+               JOIN `word` w ON w.id=c.word_id
+               WHERE c.id=%s AND c.user_id=%s AND c.book_id=%s""",
+            (req.item_id, user["id"], book["id"]),
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到这道例句填空题")
+        if row["status"] == "passed":
+            return {"correct": True, "answer": row["answer"],
+                    "done": None, "total": None, "weak": False}
+        given = norm(req.value)
+        correct = bool(given) and given in set(
+            scenario_service.word_forms(row["answer"]))
+        execute(conn,
+                """UPDATE `learn_cloze`
+                   SET attempts=attempts+1, status=IF(%s,'passed','pending')
+                   WHERE id=%s""", (int(correct), row["id"]))
+        if not correct:
+            execute(conn,
+                    """UPDATE `progress` SET cloze_wrong=LEAST(cloze_wrong+1, 9)
+                       WHERE user_id=%s AND book_id=%s AND word_id=%s AND round=5""",
+                    (user["id"], book["id"], row["word_id"]))
+        execute(conn,
+                """INSERT INTO `answer_log`
+                   (user_id, book_id, word_id, round, kind, action,
+                    user_answer, correct)
+                   VALUES (%s,%s,%s,5,'cloze','learn_cloze',%s,%s)""",
+                (user["id"], book["id"], row["word_id"], req.value, int(correct)))
+        totals = one(
+            conn,
+            """SELECT COUNT(*) AS total, SUM(status='passed') AS passed
+               FROM `learn_cloze` WHERE daily_plan_id=%s""",
+            (row["daily_plan_id"],),
+        )
+        return {"correct": correct, "answer": row["answer"] if correct else None,
+                "done": int(totals["passed"] or 0), "total": int(totals["total"] or 0),
+                "weak": not correct}
 
 
 @router.get("/api/review/stats")

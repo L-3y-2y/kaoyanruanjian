@@ -248,6 +248,26 @@ CREATE TABLE IF NOT EXISTS `article_cloze` (
   INDEX `idx_article_cloze_user` (`user_id`,`book_id`,`article_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Post-learning example cloze: rows are created once per plan when the five
+-- rounds finish and shown on the learning_done card. Answers stay server-side.
+-- Reinstated from the fa4f54f era with its original column names so existing
+-- installations need no migration (the legacy table is empty and was unused).
+CREATE TABLE IF NOT EXISTS `learn_cloze` (
+  `id`           INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id`      INT NOT NULL,
+  `book_id`      INT NOT NULL DEFAULT 1,
+  `daily_plan_id` INT NOT NULL,
+  `word_id`      INT NOT NULL,
+  `sentence`     VARCHAR(512) NOT NULL,
+  `translation`  VARCHAR(512) NULL,
+  `answer`       VARCHAR(128) NOT NULL,
+  `status`       ENUM('pending','passed') NOT NULL DEFAULT 'pending',
+  `attempts`     INT NOT NULL DEFAULT 0,
+  `created_at`   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uk_cloze_plan_word` (`daily_plan_id`,`word_id`),
+  INDEX `idx_cloze_user` (`user_id`,`book_id`,`daily_plan_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Study-time dashboard: one row per (user, day), seconds accumulated via the
 -- frontend heartbeat. Never touched by progress/answer_log/chat.
 CREATE TABLE IF NOT EXISTS `study_time` (
