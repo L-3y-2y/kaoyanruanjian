@@ -22,6 +22,14 @@ const confirmKnown = ref(false)
 const preview = ref(null)
 const skipMastered = ref(false)
 let previewTimer = null
+// 学完一批后同一天再选一批新词：复用选词卡，不新增服务端接口。
+const forcePlan = ref(false)
+const showPlanPicker = computed(() => state.value?.kind === 'need_plan' || forcePlan.value)
+// 发音状态：浏览器 TTS 失败时给出可见提示，不再静默无声。
+const playState = ref('idle')
+const playMsg = ref('')
+// R1「认识」后先停在本卡展示汉语，点「下一个词」才推进。
+const pendingNext = ref(null)
 
 function norm(s) {
   return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ')
@@ -57,7 +65,7 @@ const overLimit = computed(() => Boolean(
 
 // 「这 N 个词里有多少已在别的书背熟」——只读预览，不写任何数据。
 async function loadPreview() {
-  if (state.value?.kind !== 'need_plan') { preview.value = null; return }
+  if (!showPlanPicker.value) { preview.value = null; return }
   try {
     preview.value = await api(`/api/plan/preview?count=${Number(countN.value)}`)
   } catch {
@@ -69,12 +77,29 @@ watch([countN, skipMastered], () => {
   previewTimer = setTimeout(loadPreview, 250)
 })
 
+function speak(text) {
+  playState.value = 'playing'
+  playMsg.value = ''
+  playWord(text, (state, message) => {
+    playState.value = state
+    playMsg.value = message || ''
+  })
+}
+function playLabel(base) {
+  if (playState.value === 'playing') return '播放中…'
+  if (playState.value === 'error') return '播放失败 · 重试'
+  return base
+}
+
 function resetTransient() {
   input.value = ''
   shownAnswer.value = ''
   revealed.value = false
   r4Phase.value = 'write'
   standardAnswer.value = ''
+  pendingNext.value = null
+  playState.value = 'idle'
+  playMsg.value = ''
 }
 function onInput() {
   if (shownAnswer.value) shownAnswer.value = ''
@@ -111,11 +136,20 @@ async function createPlan() {
       })
     })
     state.value = r.state
+    forcePlan.value = false
     resetTransient()
     await loadPool()
     onProgressChange()
   } catch (e) { error.value = e.message }
   finally { busy.value = false }
+}
+
+function startAnother() {
+  if (!pool.value?.available) return
+  forcePlan.value = true
+  if (countN.value > maxN.value) countN.value = maxN.value
+  error.value = ''
+  loadPreview()
 }
 
 async function applyState(s) {
@@ -143,6 +177,13 @@ async function submit(payload) {
       return
     }
     if (r.correct === false) { shownAnswer.value = r.answer; input.value = ''; busy.value = false; return }
+    // R1「认识」：进度已在服务端推进，但先停在本卡让用户核对汉语。
+    if (r.stay_on_card) {
+      pendingNext.value = r.state
+      revealed.value = true
+      busy.value = false
+      return
+    }
     // 听写/默写答对：先给出「默写正确」反馈，再跳下一个词。
     const wasSpell = ['r2', 'r3', 'r5'].includes(kindBefore)
     if (wasSpell && r.state) {
@@ -163,6 +204,20 @@ async function submit(payload) {
     busy.value = false
   } catch (e) {
     error.value = e.message
+    busy.value = false
+  }
+}
+
+async function continueNext() {
+  const next = pendingNext.value
+  if (!next || busy.value) return
+  pendingNext.value = null
+  busy.value = true
+  try {
+    await applyState(next)
+  } catch (e) {
+    error.value = e.message
+  } finally {
     busy.value = false
   }
 }
@@ -198,8 +253,8 @@ onBeforeUnmount(() => {
     <section v-if="loading" class="card muted">正在读取服务端状态…</section>
     <p class="error" v-if="error">{{ error }}</p>
 
-    <section v-if="state?.kind === 'need_plan'" class="card">
-      <h2>今天要背多少个词？<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
+    <section v-if="showPlanPicker" class="card">
+      <h2>这一批要背多少个词？<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
       <p class="muted">拖动滑轴选择数量，1～100 个任选。新词只从「未掌握池」取，不会和以前的日期批次重复。</p>
       <div class="range-box">
         <div class="range-value"><strong>{{ countN }}</strong> <span>词</span></div>
@@ -232,13 +287,15 @@ onBeforeUnmount(() => {
     </section>
 
     <section v-else-if="state?.kind === 'learning_done'" class="card done">
-      <h2>今天的 {{ state.word_count }} 个词已学完<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
+      <h2>这一批的 {{ state.word_count }} 个词已学完<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
       <p>五轮全部通过，已进入复习池，之后会按遗忘曲线（1/2/4/7/15/30 天）自动安排复习。</p>
-      <p class="muted">接下来去短文里再看一遍这些词在语境中的意思，做语境填空巩固。</p>
+      <p class="muted">还想继续？可以再从没学过的词里挑一批；也可以去短文里看这些词在语境中的意思。</p>
       <div class="actions">
-        <button class="primary" @click="goTab('articles')">去看每日短文</button>
+        <button class="primary" :disabled="!pool?.available" @click="startAnother">再背一批新词</button>
+        <button class="ghost" @click="goTab('articles')">去看每日短文</button>
         <button class="ghost" @click="goTab('review')">去复习板块</button>
       </div>
+      <p class="hint" v-if="!pool?.available">未掌握池里已经没有新词了，先去复习巩固吧。</p>
     </section>
 
     <section v-else-if="state?.kind?.startsWith('r')" class="card quiz">
@@ -254,24 +311,30 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="correctFlash" class="correct-flash">✓ 默写正确，做得好！</div>
+      <p class="speak-hint" v-if="playMsg">{{ playMsg }}</p>
 
       <template v-if="state.kind === 'r1'">
         <div class="word-big">{{ state.word }}</div>
         <div class="reveal" v-if="revealed">
           <span class="phonetic">{{ state.phonetic || '' }}</span>
           <span>{{ state.pos || '' }} {{ state.translation }}</span>
-          <button class="ghost" @click="playWord(state.speak_text)">播放读音</button>
+          <button class="ghost" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         </div>
         <div class="actions">
-          <button v-if="!revealed" :disabled="busy" @click="submit({ action: 'unknown' })">陌生</button>
-          <button class="primary" :disabled="busy" @click="submit({ action: 'known' })">认识</button>
+          <template v-if="pendingNext">
+            <button class="primary" :disabled="busy" @click="continueNext">下一个词</button>
+          </template>
+          <template v-else>
+            <button v-if="!revealed" :disabled="busy" @click="submit({ action: 'unknown' })">陌生</button>
+            <button class="primary" :disabled="busy" @click="submit({ action: 'known' })">认识</button>
+          </template>
         </div>
-        <p class="hint" v-if="!revealed">只显示英文。点「陌生」才展开读音和含义，再点「认识」才过。</p>
+        <p class="hint" v-if="!revealed">只显示英文。点按钮后展开读音和汉语，确认后再继续。</p>
       </template>
 
       <template v-else-if="state.kind === 'r2'">
         <p class="prompt">听读音，拼写这个单词</p>
-        <button class="ghost speak" @click="playWord(state.speak_text)">播放读音（可随时重播）</button>
+        <button class="ghost speak" @click="speak(state.speak_text)">{{ playLabel('播放读音（可随时重播）') }}</button>
         <input v-model="input" @input="onInput" @keyup.enter="submit({ action: 'spell', value: input })"
                autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="在这里拼写英文" />
         <div class="actions"><button class="primary" :disabled="busy" @click="submit({ action: 'spell', value: input })">提交</button></div>
@@ -281,7 +344,7 @@ onBeforeUnmount(() => {
       <template v-else-if="state.kind === 'r3'">
         <p class="prompt">看汉语释义，默写英文</p>
         <div class="word-cn">{{ state.translation }} <small>{{ state.pos || '' }}</small></div>
-        <button class="ghost speak" @click="playWord(state.speak_text)">播放读音</button>
+        <button class="ghost speak" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         <input v-model="input" @input="onInput" @keyup.enter="submit({ action: 'spell', value: input })"
                autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="默写英文单词" />
         <div class="actions"><button class="primary" :disabled="busy" @click="submit({ action: 'spell', value: input })">提交</button></div>
@@ -332,6 +395,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.speak-hint {
+  margin: 8px 0 4px; text-align: center; font-size: 12.5px;
+  color: var(--danger, #c0392b); line-height: 1.5;
+}
 .pool-line {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   margin-top: 16px; padding: 12px 14px; border-radius: 14px;
