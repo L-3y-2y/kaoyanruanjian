@@ -28,58 +28,15 @@ const showPlanPicker = computed(() => state.value?.kind === 'need_plan' || force
 // 发音状态：浏览器 TTS 失败时给出可见提示，不再静默无声。
 const playState = ref('idle')
 const playMsg = ref('')
-// R1「认识」后先停在本卡展示汉语，点「下一个词」才推进。
+// R1 四选一：选对后停在本卡展示汉语，点「下一个词」才推进。
 const pendingNext = ref(null)
-// 五轮学完后的例句填空：答案只在服务端，前端只拿到挖空句子。
-const cloze = ref({ items: [], done: 0, total: 0, complete: false })
-const clozeAnswers = ref({})
-const clozeFeedback = ref({})
-const clozeBusy = ref(false)
-const clozeLoading = ref(false)
+// R5 语境填空：句子与答案都在服务端，前端只拿到挖空句子。
+const r5Feedback = ref('')
 
-async function loadCloze(planId) {
-  if (!planId) { cloze.value = { items: [], done: 0, total: 0, complete: false }; return }
-  clozeLoading.value = true
-  try {
-    cloze.value = await api(`/api/learn/cloze?plan_id=${planId}`)
-    clozeAnswers.value = {}
-    clozeFeedback.value = {}
-  } catch {
-    cloze.value = { items: [], done: 0, total: 0, complete: false }
-  } finally {
-    clozeLoading.value = false
-  }
+async function checkR5Cloze() {
+  if (!state.value?.cloze_id || !input.value.trim()) return
+  await submit({ action: 'cloze', value: input.value, cloze_id: state.value.cloze_id })
 }
-
-async function checkCloze(item) {
-  if (clozeBusy.value || item.status === 'passed') return
-  const value = String(clozeAnswers.value[item.id] || '').trim()
-  if (!value) return
-  clozeBusy.value = true
-  try {
-    const r = await api('/api/learn/cloze/check', {
-      method: 'POST',
-      body: JSON.stringify({ item_id: item.id, value })
-    })
-    cloze.value.items = cloze.value.items.map(x =>
-      x.id === item.id ? { ...x, status: r.correct ? 'passed' : x.status, attempts: x.attempts + 1 } : x)
-    cloze.value.done = r.done ?? cloze.value.done
-    cloze.value.total = r.total ?? cloze.value.total
-    cloze.value.complete = r.total != null && r.done === r.total
-    clozeFeedback.value = { ...clozeFeedback.value,
-      [item.id]: r.correct ? 'ok' : (r.weak ? 'weak' : 'bad') }
-    if (r.correct) clozeAnswers.value = {}
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    clozeBusy.value = false
-  }
-}
-
-watch(() => state.value?.kind, (kind) => {
-  if (kind === 'learning_done') loadCloze(state.value?.plan_id)
-  else cloze.value = { items: [], done: 0, total: 0, complete: false }
-})
 
 function norm(s) {
   return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ')
@@ -148,6 +105,7 @@ function resetTransient() {
   r4Phase.value = 'write'
   standardAnswer.value = ''
   pendingNext.value = null
+  r5Feedback.value = ''
   playState.value = 'idle'
   playMsg.value = ''
 }
@@ -219,21 +177,29 @@ async function submit(payload) {
       method: 'POST',
       body: JSON.stringify({ progress_id: state.value.progress_id, ...payload })
     })
-    if (r.reveal) { revealed.value = true; busy.value = false; return }
+    // R4 写义后揭晓标准答案，进入自评阶段。
     if (r.standard_answer != null) {
       standardAnswer.value = r.standard_answer
       r4Phase.value = 'assess'
       busy.value = false
       return
     }
-    if (r.correct === false) { shownAnswer.value = r.answer; input.value = ''; busy.value = false; return }
-    // R1「认识」：进度已在服务端推进，但先停在本卡让用户核对汉语。
+    // R1 四选一选对 / 旧版「认识」：进度已推进，先停在本卡让用户核对汉语。
     if (r.stay_on_card) {
       pendingNext.value = r.state
       revealed.value = true
       busy.value = false
       return
     }
+    // 答错：R5 语境填空给出针对性提示，其余显示正确答案并清空输入。
+    if (r.correct === false) {
+      if (kindBefore === 'r5' && r.weak) r5Feedback.value = 'weak'
+      else shownAnswer.value = r.answer || ''
+      input.value = ''
+      busy.value = false
+      return
+    }
+    if (r.reveal) { revealed.value = true; busy.value = false; return }
     // 听写/默写答对：先给出「默写正确」反馈，再跳下一个词。
     const wasSpell = ['r2', 'r3', 'r5'].includes(kindBefore)
     if (wasSpell && r.state) {
@@ -338,29 +304,7 @@ onBeforeUnmount(() => {
 
     <section v-else-if="state?.kind === 'learning_done'" class="card done">
       <h2>这一批的 {{ state.word_count }} 个词已学完<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
-      <p>五轮全部通过，已进入复习池，之后会按遗忘曲线（1/2/4/7/15/30 天）自动安排复习。</p>
-      <div class="cloze-box">
-        <h3>例句填空 · 在语境里再用一次</h3>
-        <p class="muted small">每个词都现写一句新例句，答案只在服务端。填错会标记薄弱词，明天复习优先安排。</p>
-        <p v-if="clozeLoading" class="muted small">正在写例句…</p>
-        <p v-if="!clozeLoading && !cloze.items.length" class="muted small">这一批暂时没有可练习的词。</p>
-        <div v-for="(q, qi) in cloze.items" :key="q.id" class="question">
-          <p class="example-sentence">{{ qi + 1 }}. {{ q.sentence }}</p>
-          <div class="answer-row">
-            <input v-model="clozeAnswers[q.id]" :disabled="clozeBusy || q.status === 'passed'"
-                   placeholder="填入挖空的英文单词" @keyup.enter="checkCloze(q)" />
-            <button class="primary" :disabled="clozeBusy || q.status === 'passed' || !clozeAnswers[q.id]"
-                    @click="checkCloze(q)">检查</button>
-          </div>
-          <p v-if="clozeFeedback[q.id] === 'ok'" class="ok-note">✓ 填对了，记得牢</p>
-          <p v-if="clozeFeedback[q.id] === 'bad'" class="bad-note">✗ 再想想（大小写不敏感）</p>
-          <p v-if="clozeFeedback[q.id] === 'weak'" class="bad-note">✗ 已标记薄弱，明天复习优先安排，继续重试</p>
-        </div>
-        <div class="actions" v-if="cloze.items.length">
-          <span class="chip">已填对 {{ cloze.done }} / {{ cloze.total }}</span>
-          <span v-if="cloze.complete" class="ok-note">语境巩固完成</span>
-        </div>
-      </div>
+      <p>五轮全部通过（含第五轮语境填空），已进入复习池，之后会按遗忘曲线（1/2/4/7/15/30 天）自动安排复习。</p>
       <p class="muted">还想继续？可以再从没学过的词里挑一批；也可以去短文里看这些词在语境中的意思。</p>
       <div class="actions">
         <button class="primary" :disabled="!pool?.available" @click="startAnother">再背一批新词</button>
@@ -392,16 +336,25 @@ onBeforeUnmount(() => {
           <span>{{ state.pos || '' }} {{ state.translation }}</span>
           <button class="ghost" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         </div>
+        <div class="choice-list" v-if="!revealed && state.options?.length">
+          <button v-for="(op, oi) in state.options" :key="oi" class="choice-item"
+                  :disabled="busy" @click="submit({ action: 'choice', value: op.text })">
+            {{ op.text }}
+          </button>
+        </div>
         <div class="actions">
           <template v-if="pendingNext">
             <button class="primary" :disabled="busy" @click="continueNext">下一个词</button>
           </template>
-          <template v-else>
-            <button v-if="!revealed" :disabled="busy" @click="submit({ action: 'unknown' })">陌生</button>
-            <button class="primary" :disabled="busy" @click="submit({ action: 'known' })">认识</button>
+          <template v-else-if="revealed && shownAnswer">
+            <button class="primary" :disabled="busy" @click="submit({ action: 'choice', value: state.translation })">选对了，继续</button>
+          </template>
+          <template v-else-if="revealed">
+            <button class="primary" :disabled="busy" @click="submit({ action: 'known' })">认识，下一个</button>
           </template>
         </div>
-        <p class="hint" v-if="!revealed">只显示英文。点按钮后展开读音和汉语，确认后再继续。</p>
+        <p class="hint" v-if="!revealed">看英文，选出正确的汉语意思（四选一）。</p>
+        <p class="bad-note" v-if="shownAnswer && !pendingNext">选错了，正确答案是「{{ shownAnswer }}」，记住再继续。</p>
       </template>
 
       <template v-else-if="state.kind === 'r2'">
@@ -440,17 +393,28 @@ onBeforeUnmount(() => {
             <button class="primary" :disabled="busy" @click="submit({ action: 'self_assess', value: input, assessment: 'remembered' })">记住了</button>
             <button :disabled="busy" @click="submit({ action: 'self_assess', value: input, assessment: 'forgotten' })">没记住</button>
           </div>
-          <p class="hint">「没记住」只做标记与统计，不会让你重填，也不改变本批次流程。</p>
+          <p class="hint">选「没记住」会把这个词排到本批末尾，稍后重新听写、默写一遍。</p>
         </template>
       </template>
 
       <template v-else-if="state.kind === 'r5'">
-        <p class="prompt">看汉语，默写英文</p>
-        <div class="word-cn">{{ state.translation }} <small>{{ state.pos || '' }}</small></div>
-        <input v-model="input" @input="onInput" @keyup.enter="submit({ action: 'spell', value: input })"
-               autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="默写英文单词" />
-        <div class="actions"><button class="primary" :disabled="busy" @click="submit({ action: 'spell', value: input })">提交</button></div>
-        <p class="answer" v-if="shownAnswer">正确答案：{{ shownAnswer }}</p>
+        <template v-if="state.cloze_id && state.cloze_sentence">
+          <p class="prompt">读句子，填出挖空的英文单词</p>
+          <p class="example-sentence">{{ state.cloze_sentence }}</p>
+          <p class="muted small">动作：{{ state.pos || '' }} · {{ state.translation }}</p>
+          <input v-model="input" @input="onInput" @keyup.enter="checkR5Cloze"
+                 autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="填入挖空的英文单词" />
+          <div class="actions"><button class="primary" :disabled="busy || !input.trim()" @click="checkR5Cloze">提交</button></div>
+          <p class="bad-note" v-if="r5Feedback === 'weak'">✗ 已标记薄弱，明天复习优先安排，再试一次。</p>
+        </template>
+        <template v-else>
+          <p class="prompt">看汉语，默写英文（例句还在准备中）</p>
+          <div class="word-cn">{{ state.translation }} <small>{{ state.pos || '' }}</small></div>
+          <input v-model="input" @input="onInput" @keyup.enter="submit({ action: 'spell', value: input })"
+                 autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="默写英文单词" />
+          <div class="actions"><button class="primary" :disabled="busy" @click="submit({ action: 'spell', value: input })">提交</button></div>
+          <p class="answer" v-if="shownAnswer">正确答案：{{ shownAnswer }}</p>
+        </template>
       </template>
     </section>
   </main>
@@ -542,4 +506,16 @@ onBeforeUnmount(() => {
 .answer-row input { flex: 1; min-width: 0; }
 .answer-row button { flex: none; }
 .question { margin-bottom: 18px; }
+.choice-list {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 18px 0 4px;
+}
+.choice-item {
+  min-height: 52px; padding: 10px 12px; text-align: left; line-height: 1.45;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  background: var(--card); color: var(--ink); font-size: 14px;
+  transition: border-color .15s, transform .1s;
+}
+.choice-item:hover:not(:disabled) { border-color: var(--accent); transform: translateY(-1px); }
+.choice-item:active:not(:disabled) { transform: translateY(0); }
+@media (max-width: 380px) { .choice-list { grid-template-columns: 1fr; } }
 </style>
