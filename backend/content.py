@@ -13,6 +13,7 @@ old articles showing the meaning they had when generated.
 """
 
 import json
+import random
 import re
 from datetime import date, datetime, time, timedelta
 
@@ -292,6 +293,11 @@ def _segment_prompt(groups, done, idx, total, want, scene, book, closing=False):
         f"passage for a learner preparing for {p['exam_en']}. "
         f"Length: {want - 8} to {want + 8} words. "
     )
+    # The paged path is used for every shelf (all minimum lengths > 90). Without
+    # the profile here the model only saw the exam NAME and wrote the same
+    # generic campus prose for CET-4 and KaoYan. Carry the full level brief:
+    # vocabulary, sentence complexity and topic range must follow the book.
+    head += f"Level and topic brief: {p['level']} "
     if done:
         head += (f'The passage so far ends with: "...{prev}" Continue the same topic '
                  "naturally, without repeating earlier sentences. ")
@@ -863,6 +869,37 @@ def _template_questions(article, words, qtypes=None):
     return items
 
 
+def rebalance_options(items, seed=0):
+    """Spread correct answers across A/B/C/D and shuffle distractor order.
+
+    Both the template writer and the LLM tend to put the right choice first,
+    which makes a whole paper answer A,A,A,... Fix it at the data layer: rotate
+    the correct option into a position derived from the seed + question index,
+    and shuffle the other options around it. Deterministic, so a saved paper
+    keeps the same order on every reload.
+    """
+    letters = ["A", "B", "C", "D"]
+    rng = random.Random(str(seed))
+    shifted = 0
+    for item in items or []:
+        opts = item.get("options")
+        right = item.get("correct_option")
+        if not opts or right not in opts:
+            continue
+        pairs = [(k, opts[k]) for k in letters if k in opts]
+        if len(pairs) != 4:
+            continue
+        rng.shuffle(pairs)
+        old_idx = next(i for i, (k, _) in enumerate(pairs) if k == right)
+        target = (int(seed) + shifted) % 4
+        shifted += 1
+        shift = (old_idx - target) % 4
+        pairs = pairs[shift:] + pairs[:shift]
+        item["options"] = {letters[i]: text for i, (_, text) in enumerate(pairs)}
+        item["correct_option"] = letters[target]
+    return items
+
+
 def _question_prompt(article, words, book=None):
     word_list = ", ".join(r["word"].strip() for r in words)
     p = profile_for(book)
@@ -880,7 +917,8 @@ def _question_prompt(article, words, book=None):
         "\"reference_answer\" (Chinese key points for grading). For vocabulary, "
         "detail and subjective, also include \"word\" copied exactly from the target "
         "word list. Distractors must be plausible and related to the passage; do not "
-        "reveal the answer in the stem. Do not include any text outside the JSON."
+        "reveal the answer in the stem. Vary the correct_option across A/B/C/D — "
+        "never put most correct answers in A. Do not include any text outside the JSON."
         + book_context(book)
         + f"\n\nTarget words: {word_list}\n\nPassage:\n{article['body']}"
     )
@@ -950,6 +988,9 @@ def _questions_for(conn, article_id, user_id, article, words, book=None):
             items = None
     if items is None:
         items = _template_questions(article, words, qtypes_for(profile_for(book)))
+    # The LLM (and the template writer) strongly prefers option A. Rotate the
+    # correct answers into distinct positions before persisting them.
+    rebalance_options(items, seed=int(article_id or 0) + int(user_id or 0))
     # Avoid duplicate question sets if a racing request already filled this
     # article while our LLM call was running.
     if one(conn, "SELECT id FROM `question` WHERE article_id=%s LIMIT 1", (article_id,)):

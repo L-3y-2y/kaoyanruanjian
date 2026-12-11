@@ -90,6 +90,15 @@ def admin_page():
     return HTMLResponse("<meta charset='utf-8'><h3>前端还没构建</h3>", status_code=200)
 
 
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def pwa_manifest():
+    """Serve the install manifest with the MIME type Android/Chrome expects."""
+    path = DIST / "manifest.webmanifest"
+    if path.is_file():
+        return FileResponse(str(path), media_type="application/manifest+json")
+    return JSONResponse(status_code=404, content={"detail": "manifest not built"})
+
+
 if DIST.is_dir():
     app.mount("/", StaticFiles(directory=str(DIST), html=True), name="frontend")
 else:

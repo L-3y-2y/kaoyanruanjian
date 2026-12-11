@@ -373,6 +373,7 @@ class AnswerIn(BaseModel):
     value: str = ""
     assessment: str = ""
     cloze_id: int | None = None
+    hint_used: bool = False
 
 
 def _answer_learn(conn, uid, p, req):
@@ -444,8 +445,9 @@ def _answer_learn(conn, uid, p, req):
                 """UPDATE `learn_cloze`
                    SET attempts=attempts+1, status=IF(%s,'passed','pending')
                    WHERE id=%s""", (int(correct), crow["id"]))
-        log_answer(conn, uid, p, "r5_cloze", value=req.value, correct=int(correct))
         if not correct:
+            log_answer(conn, uid, p, "r5_cloze", value=req.value, correct=0)
+
             execute(conn,
                     """UPDATE `progress` SET wrong_count=wrong_count+1 WHERE id=%s AND status='pending'""",
                     (p["id"],))
@@ -458,8 +460,19 @@ def _answer_learn(conn, uid, p, req):
             result["weak"] = True
             return result
         require_mark_done(conn, p["id"])
+        # A correct answer obtained by opening the Chinese hint is an assisted
+        # pass, not clean recall. Keep the learner moving but flag the word as
+        # weak so tomorrow's review queue pulls it to the front.
+        if req.hint_used:
+            execute(conn,
+                    """UPDATE `progress` SET cloze_wrong=LEAST(cloze_wrong+1, 9)
+                       WHERE user_id=%s AND book_id=%s AND word_id=%s AND round=5""",
+                    (uid, p["book_id"], p["word_id"]))
+        log_answer(conn, uid, p, "r5_cloze", value=req.value, correct=1,
+                   assessment="hint" if req.hint_used else None)
         result["correct"] = True
         result["answer"] = crow["answer"]
+        result["hint_used"] = bool(req.hint_used)
 
     elif r in (2, 3, 5) and action == "spell":
         if norm(req.value) == norm(p["spelling"]):
