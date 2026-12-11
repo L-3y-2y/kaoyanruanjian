@@ -4,6 +4,7 @@
 """
 
 import time
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -337,7 +338,7 @@ def create_plan(req: PlanIn, user=Depends(current_user)):
                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                 rows,
             )
-        return {
+        result = {
             "plan_id": plan_id,
             "study_date": str(one(conn, "SELECT CURDATE() AS d")["d"]),
             "word_count": len(words),
@@ -348,12 +349,29 @@ def create_plan(req: PlanIn, user=Depends(current_user)):
             "state": fetch_state(conn, uid, "learn", book["id"]),
         }
 
+    # Warm R5 sentences off the request path. Full word rows are read with a
+    # fresh connection because the transaction above has already committed.
+    word_ids = [w["id"] for w in words]
+    if word_ids and llm_configured():
+        def _warm():
+            from db import connect
+            c = connect()
+            marks = ",".join(["%s"] * len(word_ids))
+            rows = query(c,
+                         f"""SELECT id, word, pos, translation FROM `word`
+                             WHERE id IN ({marks})""", word_ids)
+            c.close()
+            _warm_r5_cloze(uid, book["id"], plan_id, rows)
+        threading.Thread(target=_warm, daemon=True, name="r5-cloze-warm").start()
+    return result
+
 
 class AnswerIn(BaseModel):
     progress_id: int
     action: str
     value: str = ""
     assessment: str = ""
+    cloze_id: int | None = None
 
 
 def _answer_learn(conn, uid, p, req):
@@ -364,7 +382,31 @@ def _answer_learn(conn, uid, p, req):
         "stay_on_card": False,
     }
     r, action = p["round"], req.action
-    if r == 1 and action == "unknown":
+    if r == 1 and action == "choice":
+        # Objective recognition check: the learner picks one of four meanings.
+        # A miss does not advance — show the right answer and let them retry.
+        picked = norm(req.value)
+        right = norm(p["meaning"])
+        if picked == right:
+            require_mark_done(conn, p["id"])
+            log_answer(conn, uid, p, "choice", value=req.value, correct=1)
+            result["correct"] = True
+            result["stay_on_card"] = True
+            result["reveal"] = True
+            advance_state(conn, uid, "learn", p["book_id"], p["daily_plan_id"])
+            result["state"] = fetch_state(conn, uid, "learn", p["book_id"])
+            return result
+        else:
+            execute(conn,
+                    "UPDATE `progress` SET wrong_count=wrong_count+1 WHERE id=%s AND status='pending'",
+                    (p["id"],))
+            log_answer(conn, uid, p, "choice", value=req.value, correct=0)
+            result["correct"] = False
+            result["answer"] = p["meaning"]
+            result["reveal"] = True
+            return result
+
+    elif r == 1 and action == "unknown":
         execute(conn,
                 "UPDATE `progress` SET wrong_count=wrong_count+1 WHERE id=%s AND status='pending'",
                 (p["id"],))
@@ -379,6 +421,44 @@ def _answer_learn(conn, uid, p, req):
         # The word is already committed, but hold on this card so the learner
         # can check the Chinese meaning they just claimed to know.
         result["stay_on_card"] = True
+
+    elif r == 5 and action == "cloze":
+        # R5 is now an in-context fill-in: a freshly written sentence with the
+        # word blanked. The answer never leaves the server; judge with the same
+        # word_forms() the article/learn cloze quizzes use.
+        if not req.cloze_id:
+            raise HTTPException(status_code=400, detail="缺少填空题编号")
+        crow = one(
+            conn,
+            """SELECT c.*, w.word AS answer FROM `learn_cloze` c
+               JOIN `word` w ON w.id=c.word_id
+               WHERE c.id=%s AND c.user_id=%s AND c.word_id=%s""",
+            (req.cloze_id, uid, p["word_id"]),
+        )
+        if not crow:
+            raise HTTPException(status_code=404, detail="找不到这道填空题，请刷新页面")
+        correct = bool(norm(req.value)) and norm(req.value) in set(
+            scenario_service.word_forms(crow["answer"]))
+        execute(conn,
+                """UPDATE `learn_cloze`
+                   SET attempts=attempts+1, status=IF(%s,'passed','pending')
+                   WHERE id=%s""", (int(correct), crow["id"]))
+        log_answer(conn, uid, p, "r5_cloze", value=req.value, correct=int(correct))
+        if not correct:
+            execute(conn,
+                    """UPDATE `progress` SET wrong_count=wrong_count+1 WHERE id=%s AND status='pending'""",
+                    (p["id"],))
+            # Flag the word so tomorrow's review pulls it to the front.
+            execute(conn,
+                    """UPDATE `progress` SET cloze_wrong=LEAST(cloze_wrong+1, 9)
+                       WHERE user_id=%s AND book_id=%s AND word_id=%s AND round=5""",
+                    (uid, p["book_id"], p["word_id"]))
+            result["correct"] = False
+            result["weak"] = True
+            return result
+        require_mark_done(conn, p["id"])
+        result["correct"] = True
+        result["answer"] = crow["answer"]
 
     elif r in (2, 3, 5) and action == "spell":
         if norm(req.value) == norm(p["spelling"]):
@@ -406,6 +486,22 @@ def _answer_learn(conn, uid, p, req):
         log_answer(conn, uid, p, "self_assess", value=req.value,
                    assessment=req.assessment)
         result["correct"] = None
+        if req.assessment == "forgotten":
+            # "没记住" now has a real consequence: requeue this word's R2-R5
+            # at the tail of the batch, so the learner meets it again after
+            # the other words instead of a bare assessment that changes nothing.
+            max_cycle = one(conn,
+                            """SELECT IFNULL(MAX(cycle_no),0) AS c FROM `progress`
+                               WHERE user_id=%s AND daily_plan_id=%s AND status='pending'""",
+                            (uid, p["daily_plan_id"]))["c"]
+            execute(conn,
+                    """UPDATE `progress`
+                       SET status='pending', cycle_no=%s,
+                           wrong_count=wrong_count+1
+                       WHERE user_id=%s AND daily_plan_id=%s AND word_id=%s
+                         AND round BETWEEN 2 AND 5 AND status='done'""",
+                    (max_cycle + 1, uid, p["daily_plan_id"], p["word_id"]))
+            result["requeued"] = True
 
     else:
         raise HTTPException(status_code=400, detail="action 与当前轮次不匹配")
@@ -509,6 +605,38 @@ def answer(req: AnswerIn, user=Depends(current_user)):
 class LearnClozeCheckIn(BaseModel):
     item_id: int
     value: str = ""
+
+
+def _warm_r5_cloze(uid, book_id, plan_id, words):
+    """Generate one fresh example sentence per word of a batch, in background.
+
+    R5 needs a sentence for every word, not just the five the post-learning
+    card used to cover. Generation runs off the request thread (and outside
+    any DB transaction) so creating a plan stays instant; a learner who races
+    ahead simply gets the spelling fallback until rows appear.
+    """
+    try:
+        from db import connect
+        gen_conn = connect()
+        book = book_row(gen_conn, book_id)
+        candidates = [{
+            "word_id": w["id"], "word": w["word"], "pos": w["pos"] or "",
+            "translation": w["translation"] or "", "kind": "learn", "avoid": [],
+        } for w in words]
+        items = scenario_service.build_items(candidates, book, workers=3)
+        gen_conn.close()
+        with transaction() as conn:
+            for it in items:
+                execute(conn,
+                        """INSERT IGNORE INTO `learn_cloze`
+                           (user_id, book_id, daily_plan_id, word_id, sentence,
+                            translation, answer)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                        (uid, book_id, plan_id, it["word_id"], it["sentence"],
+                         it["translation"], it["answer"]))
+    except Exception:
+        # Best-effort: R5 falls back to dictation if sentences are unavailable.
+        pass
 
 
 def _learn_cloze_candidates(conn, user, book, plan_id):

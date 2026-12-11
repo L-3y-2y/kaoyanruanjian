@@ -15,7 +15,7 @@ import re
 
 from fastapi import HTTPException
 
-from db import execute, one
+from db import execute, one, query
 
 REVIEW_INTERVALS = (1, 2, 4, 7, 15, 30)
 
@@ -136,6 +136,40 @@ def plan_totals(conn, uid, plan_id, min_round, max_round):
     return {"done": int(row["done"] or 0), "total": int(row["total"] or 0)}
 
 
+def _choice_options(conn, book, word_id, translation, n=4):
+    """R1 objective check: correct meaning + distractors from the same book.
+
+    Distractors come from other words in the current book, never from the
+    current word. Deterministic order (by id) so a refresh does not reshuffle
+    the options under the learner; the correct one is NOT marked server-side.
+    """
+    import random
+    right = (translation or "").strip()
+    rows = query(
+        conn,
+        """SELECT w.translation AS translation FROM `word` w
+           WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
+             AND w.id<>%s AND w.translation IS NOT NULL
+             AND TRIM(w.translation)<>'' AND TRIM(w.translation)<>%s
+           GROUP BY w.translation ORDER BY MIN(w.id) LIMIT 60""",
+        (book_pattern(book), word_id, right),
+    )
+    pool = []
+    seen = {norm(right)} if right else set()
+    for r in rows:
+        text = (r["translation"] or "").strip()
+        key = norm(text)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        pool.append(text)
+    opts = pool[:max(0, n - 1)]
+    if right:
+        opts.append(right)
+    random.Random(word_id).shuffle(opts)
+    return [{"text": o} for o in opts]
+
+
 def item_payload(row, plan, counts, kind):
     payload = {
         "kind": kind,
@@ -188,7 +222,7 @@ def review_item_payload(row):
 
 
 NEXT_ITEM_SQL = """
-SELECT p.id, p.round, p.cycle_no, w.word, w.phonetic, w.translation, w.pos,
+SELECT p.id, p.word_id, p.round, p.cycle_no, w.word, w.phonetic, w.translation, w.pos,
        (SELECT COUNT(*) FROM `progress` g
          WHERE g.daily_plan_id=p.daily_plan_id AND g.cycle_no=p.cycle_no
            AND g.round=1) AS cycle_size
@@ -308,6 +342,19 @@ def fetch_state(conn, uid, mode, book_id, plan_id=None):
                     "word_count": plan["word_count"],
                     "stage": plan["stage"] or "memorized"}
         payload = item_payload(row, plan, counts, f"r{row['round']}")
+        if row["round"] == 1:
+            payload["options"] = _choice_options(
+                conn, book, row["word_id"], row["translation"])
+        elif row["round"] == 5:
+            cloze = one(
+                conn,
+                """SELECT id, sentence FROM `learn_cloze`
+                   WHERE user_id=%s AND book_id=%s AND word_id=%s
+                   ORDER BY id DESC LIMIT 1""",
+                (uid, book["id"], row["word_id"]),
+            )
+            payload["cloze_id"] = cloze["id"] if cloze else None
+            payload["cloze_sentence"] = cloze["sentence"] if cloze else None
         # Word-level progress so the learner sees "第 3 / 10 词" — matching the
         # number they picked on the slider — instead of a round×5 tally.
         word_done = one(
