@@ -314,6 +314,41 @@ def main():
         print(f"[5d] example cloze rows: {clz['total']} masked sentences fed into "
               f"R5, server-only answers, {len(pending)} still pending")
 
+        # [5f] Sentence generation / usage share ONE registry. R5's background
+        # sentences must be logged in word_example so the article quiz cannot
+        # regenerate them for the same word; a fresh quiz sentence must differ.
+        with transaction() as c:
+            r5_raw = [r["sentence"] for r in query(
+                c, """SELECT we.sentence FROM `word_example` we
+                      JOIN `learn_cloze` lc ON lc.word_id=we.word_id
+                         AND lc.book_id=we.book_id
+                      WHERE lc.daily_plan_id=%s AND we.source='r5_cloze'""", (plan_id,))]
+            dup_seq = query(c, """SELECT word_id,book_id,seq FROM `word_example`
+                                  GROUP BY word_id,book_id,seq HAVING COUNT(*)>1""")
+        assert r5_raw, "R5 sentences must be registered in the shared avoid-log"
+        assert not dup_seq, f"seq allocation race produced duplicates: {dup_seq}"
+        print(f"[5f] shared sentence log: {len(r5_raw)} R5 sentences registered, "
+              f"0 seq collisions")
+
+        # [5g] R1 四选一 uses 形近/义近 confusable distractors, not arbitrary
+        # early words. For adapt the 形近 partners adopt/adept must be present.
+        with transaction() as c:
+            from study_state import _choice_options, book_row
+            bk = book_row(c, 1)
+            wr = one(c, """SELECT id FROM `word`
+                           WHERE word='adapt' AND translation LIKE %s
+                           ORDER BY id LIMIT 1""", ("%适应%",))
+            adapt_opts = ([o["text"] for o in _choice_options(
+                c, bk, wr["id"], "adapt", "适应；改编")] if wr else [])
+        if wr:
+            assert len(adapt_opts) == 4, adapt_opts
+            assert any("采用" in t or "收养" in t for t in adapt_opts), \
+                f"形近词 adopt 应作为干扰项: {adapt_opts}"
+            assert any("倾向" in t or "易于" in t for t in adapt_opts), \
+                f"形近词 adept 应作为干扰项: {adapt_opts}"
+        print(f"[5g] R1 confusable distractors: adapt -> "
+              f"{[t[:12] for t in adapt_opts]}")
+
         # [5c] A finished batch must not block another one on the same date.
         again = cli.call("/api/plan", "POST", {"count": 3})
         assert again["word_count"] == 3 and again["state"]["kind"].startswith("r"), again
