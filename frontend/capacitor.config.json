@@ -1,0 +1,12 @@
+{
+  "appId": "com.li3y2y.kaoyanwords",
+  "appName": "背单词",
+  "webDir": "dist",
+  "server": {
+    "url": "http://10.77.127.242:8000",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

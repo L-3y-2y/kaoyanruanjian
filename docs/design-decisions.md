@@ -683,3 +683,13 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 前端加了 `manifest.webmanifest`、`sw.js`、192/512 图标，后端用 `application/manifest+json` 显式提供 manifest。手机 Chrome/Edge 打开局域网地址 → 菜单「添加到主屏幕」，即有独立图标和全屏启动，像 App 一样用；Service Worker 只缓存页面壳，`/api/` 一律不走缓存，进度不会读到旧数据。
 
 关键边界：**PWA 和 APK 都只是外壳，数据仍在电脑上跑的 MySQL + FastAPI**。手机不开电脑就能用的前提是后端也在公网运行——这要另行发布部署。做真 APK 可行（Capacitor/WebView 包一层），本机已有 Android SDK（platform 26/36、build-tools 34~37、adb），但只有 JDK 8，需要装 JDK 17 才能构建；对用户自用而言，PWA 省掉签名、安装包分发和更新，更划算。若之后要 APK 或云端发布，再按这两条路走。
+
+---
+
+## 40. 真 Android APK 已构建（2026-12-11）
+
+用户选了「打一个真 APK」。链路：Capacitor 6（Capacitor 7 的库要 Java 21，本机 JDK 17 不够）+ Android Gradle 项目，WebView 直接加载 `http://10.77.127.242:8000`——和 PWA 一样是外壳，数据仍在电脑上的 MySQL/FastAPI，电脑关机 App 就用不了。
+
+构建环境都放在项目内、不写系统目录：`tools/jdk-17.0.21.1+2`（微软 OpenJDK zip 解压）、`tools/gradle-8.11.1-bin.zip`（腾讯云镜像，官方源经代理超时）。本机 Android SDK 有 platform 26/36、build-tools 34~37 但没有 35，所以 `variables.gradle` 里 compile/target 改成 36，`app/build.gradle` 钉住 build-tools 36.0.0；Manifest 加 `usesCleartextTraffic` 允许局域网 HTTP。`build_apk.bat` 一键重建：npm build → cap sync → gradlew assembleDebug → 复制到 `releases/kaoyanwords-debug.apk`。
+
+产物是 debug 签名（Android Debug 证书），自用侧载足够；包名 `com.li3y2y.kaoyanwords`，版本 1.0，3.7 MB，SHA256 `e2e5e038092554bf2e7deb4d20e6ae8b9be83a3e7c2f925f453765bc7977d3ca`。服务器地址写在 `frontend/capacitor.config.json` 的 `server.url`，换 WiFi 导致 IP 变化时要改这里再跑一次 `build_apk.bat`。
