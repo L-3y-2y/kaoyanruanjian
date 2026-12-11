@@ -612,6 +612,23 @@ def main():
         # its original cycle. All four must sit at/below the batch tail.
         assert all(r["cycle_no"] >= 1 for r in pend), pend
         assert any(r["cycle_no"] > 1 for r in pend), pend
+        # [14] Reading answers must not pile up in A, and the daily-article
+        # prompt must carry the shelf's exam level (CET-4 vs KaoYan).
+        from content import _segment_prompt, rebalance_options
+        items = [{"options": {k: f"choice-{i}-{k}" for k in "ABCD"},
+                  "correct_option": "A"} for i in range(4)]
+        right_texts = [it["options"]["A"] for it in items]
+        rebalance_options(items, seed=123)
+        positions = [it["correct_option"] for it in items]
+        assert sorted(positions) == ["A", "B", "C", "D"], positions
+        for it, right in zip(items, right_texts):
+            assert it["options"][it["correct_option"]] == right, it
+        p4 = _segment_prompt([], [], 0, 3, 60, "default", {"code": "cet4"}, False)
+        pky = _segment_prompt([], [], 0, 3, 60, "default", {"code": "ky"}, False)
+        assert "四级" in p4 and "考研" in pky and p4 != pky
+        print("\n[14] reading answers spread across A-D; "
+              "article prompt follows the shelf level")
+
         print("\nALL CHECKS PASSED")
     finally:
         try:
