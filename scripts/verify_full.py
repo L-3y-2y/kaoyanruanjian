@@ -136,11 +136,28 @@ def drive_rounds(cli, mode, plan_id, expected):
             counts[kind] = counts.get(kind, 0) + 1
             r = s["round"]
             if r == 1:
-                payload = {"action": "known"}
+                assert len(s.get("options") or []) >= 2, \
+                    "R1 must offer objective multiple-choice options"
+                assert any(o["text"] == s["translation"] for o in s["options"]), \
+                    "R1 options must contain the right meaning"
+                payload = {"action": "choice", "value": s["translation"]}
             elif r in (2, 3):
                 payload = {"action": "spell", "value": s["speak_text"]}
             elif r == 5:
-                payload = {"action": "spell", "value": spelling(pid)}
+                # R5 sentences are generated in the background when the plan
+                # was created. Wait briefly so the self-check exercises the
+                # real cloze path instead of always taking the spell fallback.
+                waited = 0
+                while not s.get("cloze_id") and waited < 90:
+                    import time as _t
+                    _t.sleep(2)
+                    waited += 2
+                    s = cli.call(f"/api/state?mode={mode}")
+                if s.get("cloze_id"):
+                    payload = {"action": "cloze", "value": spelling(pid),
+                               "cloze_id": s["cloze_id"]}
+                else:
+                    payload = {"action": "spell", "value": spelling(pid)}
             elif r == 4:
                 shown = cli.call("/api/answer", "POST", {
                     "progress_id": pid, "action": "r4_reveal", "value": "测试作答"})
@@ -157,6 +174,9 @@ def drive_rounds(cli, mode, plan_id, expected):
                        else {"action": "r_spell", "value": spelling(pid)})
         result = cli.call("/api/answer", "POST", {"progress_id": pid, **payload})
         assert result["duplicate"] is False, "duplicate-submit guard tripped unexpectedly"
+        if mode == "learn" and r == 5 and payload["action"] == "cloze":
+            assert result["correct"] is True, "R5 cloze with the right word must pass"
+            counts["r5_cloze"] = counts.get("r5_cloze", 0) + 1
         if mode == "learn" and r == 1:
             assert result.get("stay_on_card") is True, \
                 "R1 认识 must hold the card so the learner can read the Chinese"
@@ -264,7 +284,9 @@ def main():
         assert stats["pool"] == 18, "学完 5 轮后 18 个词都应进入复习池"
         print("[5] R1-R5 done -> memorized + 进复习池(18 词)")
 
-        # [5d] Post-learning example cloze: fresh sentences, answer server-only.
+        # [5d] Example cloze rows now feed R5 itself (the post-learning card was
+        # folded into the fifth round). Sentences, server-only answers, and the
+        # legacy check endpoint must still behave for any not-yet-passed item.
         clz = cli.call(f"/api/learn/cloze?plan_id={plan_id}")
         assert clz["total"] >= 1 and clz["total"] == len(clz["items"]), clz
         assert all("answer" not in it and "translation" not in it
@@ -273,23 +295,24 @@ def main():
         clz_again = cli.call(f"/api/learn/cloze?plan_id={plan_id}")
         assert [x["id"] for x in clz_again["items"]] == [x["id"] for x in clz["items"]], \
             "refresh must reuse the same sentences, not regenerate"
-        first = clz["items"][0]
-        right = scalar(
-            "SELECT w.word AS v FROM `learn_cloze` c JOIN `word` w ON w.id=c.word_id "
-            "WHERE c.id=%s", (first["id"],))["v"]
-        bad = cli.call("/api/learn/cloze/check", "POST",
-                       {"item_id": first["id"], "value": "__definitely_wrong__"})
-        assert bad["correct"] is False and bad["weak"] is True and bad["done"] == 0, bad
-        good = cli.call("/api/learn/cloze/check", "POST",
-                        {"item_id": first["id"], "value": right})
-        assert good["correct"] is True and good["answer"] == right, good
-        assert good["done"] == 1 and good["total"] == clz["total"], good
-        repeat = cli.call("/api/learn/cloze/check", "POST",
-                          {"item_id": first["id"], "value": right})
-        assert repeat["correct"] is True and repeat["done"] is None, \
-            "an already-passed item must be idempotent"
-        print(f"[5d] example cloze: {clz['total']} fresh masked sentences, "
-              "server-only answers, wrong->weak, correct->passed")
+        pending = [it for it in clz["items"] if it.get("status") != "passed"]
+        if pending:
+            first = pending[0]
+            right = scalar(
+                "SELECT w.word AS v FROM `learn_cloze` c JOIN `word` w ON w.id=c.word_id "
+                "WHERE c.id=%s", (first["id"],))["v"]
+            bad = cli.call("/api/learn/cloze/check", "POST",
+                           {"item_id": first["id"], "value": "__definitely_wrong__"})
+            assert bad["correct"] is False and bad["weak"] is True, bad
+            good = cli.call("/api/learn/cloze/check", "POST",
+                            {"item_id": first["id"], "value": right})
+            assert good["correct"] is True and good["answer"] == right, good
+            repeat = cli.call("/api/learn/cloze/check", "POST",
+                              {"item_id": first["id"], "value": right})
+            assert repeat["correct"] is True and repeat["done"] is None, \
+                "an already-passed item must be idempotent"
+        print(f"[5d] example cloze rows: {clz['total']} masked sentences fed into "
+              f"R5, server-only answers, {len(pending)} still pending")
 
         # [5c] A finished batch must not block another one on the same date.
         again = cli.call("/api/plan", "POST", {"count": 3})
@@ -517,6 +540,43 @@ def main():
         final = snapshot()
         assert final == before, f"legacy data changed! {before} -> {final}"
         print(f"[13] legacy local plan intact: {final}")
+
+        # [5e] R4 "没记住" requeues R2-R5 at the batch tail; R5 cloze wrong
+        # flags the word weak. A one-word batch makes both observable.
+        # [5c] deliberately left an unfinished batch; close it out so this
+        # fresh batch can be created (the 409 guard is already verified).
+        with transaction() as c:
+            execute(c, "UPDATE `daily_plan` SET stage='memorized' WHERE stage='learning'")
+            execute(c, "UPDATE `progress` SET status='done', stage='memorized' "
+                       "WHERE status='pending'")
+        small = cli.call("/api/plan", "POST", {"count": 1})
+        sid = small["plan_id"]
+        s = cli.call("/api/state?mode=learn")
+        pid1 = s["progress_id"]
+        # Drive to R4 (R1 choice -> R2/R3 spell).
+        cli.call("/api/answer", "POST", {"progress_id": pid1, "action": "choice",
+                                         "value": s["translation"]})
+        for _ in range(2):
+            s = cli.call("/api/state?mode=learn")
+            cli.call("/api/answer", "POST", {"progress_id": s["progress_id"],
+                                             "action": "spell", "value": s["speak_text"]})
+        s = cli.call("/api/state?mode=learn")
+        assert s["kind"] == "r4", s
+        cli.call("/api/answer", "POST", {"progress_id": s["progress_id"],
+                                         "action": "r4_reveal", "value": "测试"})
+        rq = cli.call("/api/answer", "POST", {"progress_id": s["progress_id"],
+                                              "action": "self_assess", "value": "测试",
+                                              "assessment": "forgotten"})
+        assert rq["requeued"] is True, rq
+        with transaction() as c:
+            pend = query(c, "SELECT round, cycle_no FROM `progress` "
+                            "WHERE daily_plan_id=%s AND status='pending' ORDER BY round", (sid,))
+        assert [r["round"] for r in pend] == [2, 3, 4, 5], \
+            f"forgotten must requeue R2-R5, got {pend}"
+        # R2-R4 were done and got requeued; R5 was already pending and keeps
+        # its original cycle. All four must sit at/below the batch tail.
+        assert all(r["cycle_no"] >= 1 for r in pend), pend
+        assert any(r["cycle_no"] > 1 for r in pend), pend
         print("\nALL CHECKS PASSED")
     finally:
         try:

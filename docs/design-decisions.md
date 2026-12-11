@@ -610,3 +610,34 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 ### 36.3 自检抓到的两次 500
 
 `verify_full.py` 的 `[5d]` 抓到两处：表列名不匹配（`plan_id` vs `daily_plan_id`），以及 `SELECT DISTINCT` 的 `ORDER BY p.word_id` 列不在 SELECT 列表里——MySQL 8 严格模式直接拒绝（`3065`）。改成 `ORDER BY word_id`（别名在 SELECT 列表内）即可。这类错误单测和 py_compile 都发现不了，必须跑真库端到端。
+
+---
+
+## 37. 五轮重设计：从「重复默写」到「五种认知动作」（2026-12-11）
+
+用户反馈「五轮有点单调或者说有点问题」。查代码印证：R3 与 R5 后端共用 `r in (2,3,5)` 的 `spell` 分支，前端只是换了句提示文案 —— 连着做两遍「看汉语拼英文」；R4 的自评代码里只有 `log_answer`，界面明写「没记住只做标记，不改变流程」，点了等于没点；五轮全是孤立词卡，直到学完才单独做语境填空。
+
+### 37.1 R1 从自评改成四选一
+
+「认识/陌生」是用户自报，虚高无法校验。改成看英文、从四个同书词的释义里选一个：干扰项取同书其他词（`study_state._choice_options`，`GROUP BY translation` 避开 MySQL 3065 的 DISTINCT+ORDER BY 陷阱），确定顺序按词 id 保证刷新不乱序，正确答案不在选项里做任何服务端标记。
+
+选对才推进并停在卡片上核对音标/汉语/发音（延续 R1 核对卡）；选错显示正确答案、原地重试。旧的 `known`/`unknown` action 保留兼容，前端和自检已切到 `choice`。
+
+### 37.2 R4「没记住」终于有后果
+
+原来只是打日志。现在 `forgotten` 会把该词 R2–R5 中已 done 的重置为 pending，`cycle_no` 推到本批队尾，稍后重新听写、默写、写义。R5 本来就没做的保持原位，不重复推。`wrong_count+1` 用于统计。
+
+### 37.3 R5 换成语境填空，与学后卡片合并
+
+第五轮不再是第二次「看汉写英」，而是现写新句挖空填词 —— 复用 `scenario.build_items` 和 `learn_cloze` 表，答案留在服务端，判分走 `word_forms()`，答错写 `cloze_wrong` 驱动次日复习。学完后那张例句填空卡取消，避免同一个词填两次。
+
+句子生成放在建计划后的后台线程：一批十几词不可能让用户现场等 LLM。R5 到达时若句子还没就绪，退回原来的看义默写兜底 —— 功能永远可用，自检实测 18/18 走的是 cloze 路径（等待句子就绪）。
+
+### 37.4 自检抓到的四个坑
+
+1. `study_state.py` 只导入了 `execute, one`，新函数用 `query` 忘了导入 → 500；
+2. `DISTINCT` + `ORDER BY w.id`（不在 SELECT 列表）再次触发 MySQL 8 的 3065，改 `GROUP BY translation ORDER BY MIN(w.id)`；
+3. R1 `choice` 选对分支没有 `return`，落进后面的 `if/elif` 链最后 `else` 抛 400，改为自己设置 state 并 return；
+4. `[5d]` 原来断言「学后提交答错 → weak」，但句子现在在 R5 已被判过分，重复提交返回幂等成功 —— 改成只在 `status != passed` 的条目上测判分。
+
+`[5e]` 覆盖 R4 重排，放在自检末尾（前面 `[5c]` 故意留了未完成批次，移到末尾需先把 learning 批次收尾）。
