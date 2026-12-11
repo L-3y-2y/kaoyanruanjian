@@ -1,0 +1,15 @@
+{
+  "name": "背单词 · 四级/考研",
+  "short_name": "背单词",
+  "description": "按书分级背单词：五轮学习、语境填空、每日短文与周阅读。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#111318",
+  "theme_color": "#ff6b3d",
+  "icons": [
+    {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png"}
+  ]
+}

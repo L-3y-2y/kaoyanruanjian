@@ -32,10 +32,17 @@ const playMsg = ref('')
 const pendingNext = ref(null)
 // R5 语境填空：句子与答案都在服务端，前端只拿到挖空句子。
 const r5Feedback = ref('')
+// 中文释义默认隐藏：R5 考的是「从语境推回单词」，直接给释义等于默写。
+// 读不懂句子时可以主动看提示，但用了提示就算辅助通过，标记为薄弱词。
+const r5Hint = ref(false)
+const flashText = ref('✓ 默写正确，做得好！')
 
 async function checkR5Cloze() {
   if (!state.value?.cloze_id || !input.value.trim()) return
-  await submit({ action: 'cloze', value: input.value, cloze_id: state.value.cloze_id })
+  await submit({
+    action: 'cloze', value: input.value,
+    cloze_id: state.value.cloze_id, hint_used: r5Hint.value
+  })
 }
 
 function norm(s) {
@@ -106,6 +113,8 @@ function resetTransient() {
   standardAnswer.value = ''
   pendingNext.value = null
   r5Feedback.value = ''
+  r5Hint.value = false
+  flashText.value = '✓ 默写正确，做得好！'
   playState.value = 'idle'
   playMsg.value = ''
 }
@@ -172,6 +181,7 @@ async function submit(payload) {
   busy.value = true
   error.value = ''
   const kindBefore = state.value?.kind
+  const hintBefore = r5Hint.value
   try {
     const r = await api('/api/answer', {
       method: 'POST',
@@ -203,6 +213,9 @@ async function submit(payload) {
     // 听写/默写答对：先给出「默写正确」反馈，再跳下一个词。
     const wasSpell = ['r2', 'r3', 'r5'].includes(kindBefore)
     if (wasSpell && r.state) {
+      flashText.value = (kindBefore === 'r5' && hintBefore)
+        ? '✓ 已填对，但用了词义提示，明天会优先复习这个词'
+        : '✓ 默写正确，做得好！'
       correctFlash.value = true
       flashTimer = setTimeout(async () => {
         try {
@@ -326,7 +339,7 @@ onBeforeUnmount(() => {
         <button class="known-btn" :disabled="busy" @click="confirmKnown = true">熟知 · 跳过</button>
       </div>
 
-      <div v-if="correctFlash" class="correct-flash">✓ 默写正确，做得好！</div>
+      <div v-if="correctFlash" class="correct-flash">{{ flashText }}</div>
       <p class="speak-hint" v-if="playMsg">{{ playMsg }}</p>
 
       <template v-if="state.kind === 'r1'">
@@ -401,7 +414,11 @@ onBeforeUnmount(() => {
         <template v-if="state.cloze_id && state.cloze_sentence">
           <p class="prompt">读句子，填出挖空的英文单词</p>
           <p class="example-sentence">{{ state.cloze_sentence }}</p>
-          <p class="muted small">动作：{{ state.pos || '' }} · {{ state.translation }}</p>
+          <button v-if="!r5Hint" class="ghost r5-hint-btn" @click="r5Hint = true">看词义提示</button>
+          <div v-else class="r5-hint">
+            <p class="muted small">动作：{{ state.pos || '' }} · {{ state.translation }}</p>
+            <p class="hint">已用提示：填对也会记为薄弱词，明天复习优先安排。</p>
+          </div>
           <input v-model="input" @input="onInput" @keyup.enter="checkR5Cloze"
                  autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="填入挖空的英文单词" />
           <div class="actions"><button class="primary" :disabled="busy || !input.trim()" @click="checkR5Cloze">提交</button></div>
@@ -431,6 +448,16 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 学习页铺满视口：卡片吃掉剩余高度，学完卡片内容垂直居中，
+   避免手机上底部出现一大块空白。小屏内容超出时仍可正常滚动。 */
+main { display: flex; flex-direction: column; flex: 1; }
+main > section.card { flex: 1 0 auto; }
+.done { display: flex; flex-direction: column; justify-content: center; }
+.quiz { display: flex; flex-direction: column; }
+.r5-hint-btn { align-self: flex-start; font-size: 12.5px; padding: 6px 12px; }
+.r5-hint { margin: 6px 0 4px; padding: 8px 12px; border-radius: 10px; background: var(--surface); }
+.r5-hint .hint { margin-top: 2px; }
+
 .speak-hint {
   margin: 8px 0 4px; text-align: center; font-size: 12.5px;
   color: var(--danger, #c0392b); line-height: 1.5;

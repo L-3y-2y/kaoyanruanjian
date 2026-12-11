@@ -109,7 +109,9 @@ body {
 
 .app {
   max-width: var(--shell); margin: 0 auto;
-  padding: 14px var(--pad) calc(var(--tabbar-h) + 28px);
+  min-height: 100vh; min-height: 100dvh;
+  display: flex; flex-direction: column;
+  padding: 14px var(--pad) calc(var(--tabbar-h) + 28px + env(safe-area-inset-bottom));
 }
 
 h1, h2, h3 { letter-spacing: -.2px; }
@@ -473,7 +475,10 @@ code { background: var(--code-bg); padding: 1px 6px; border-radius: 5px; font-si
 .empty { color: var(--muted); padding: 26px 0; text-align: center; }
 .back { margin-bottom: 16px; }
 
-footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 30px; line-height: 1.7; }
+footer {
+  text-align: center; color: var(--muted); font-size: 12px;
+  margin-top: auto; padding-top: 30px; line-height: 1.7;
+}
 
 /* ------------------------------------------------------------------ articles / reading */
 
