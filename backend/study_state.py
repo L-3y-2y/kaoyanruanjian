@@ -50,6 +50,45 @@ def pool_size(conn, uid, book):
     )["c"]
 
 
+def log_generated_sentences(conn, book_id, items, source):
+    """Register freshly generated sentences in the shared `word_example` log.
+
+    Every fill-in path (R5 context cloze, the daily-article quiz, the legacy
+    learn cloze) must write here. `word_example` is the single "already used"
+    registry that every `avoid` list is built from. R5 used to write only
+    `learn_cloze`, so the article quiz - which reads `word_example` - could
+    regenerate the exact sentence the learner had just filled in. Centralising
+    the write keeps generation and use consistent across features.
+
+    seq is allocated as MAX(seq)+1 under UNIQUE(word_id,book_id,seq). INSERT
+    IGNORE turns a concurrent collision into a no-op; retrying with a fresh
+    MAX means a racing generator cannot silently drop a sentence from the log.
+    The whole thing is best-effort: a failed log never blocks the answer flow.
+    """
+    for it in items:
+        raw = (it.get("raw") or it.get("sentence") or "").strip()
+        if not raw:
+            continue
+        word_id = it["word_id"]
+        for attempt in range(6):
+            nxt = one(
+                conn,
+                """SELECT IFNULL(MAX(seq),0)+1 AS n FROM `word_example`
+                   WHERE word_id=%s AND book_id=%s""",
+                (word_id, book_id),
+            )["n"]
+            affected = execute(
+                conn,
+                """INSERT IGNORE INTO `word_example`
+                   (word_id,book_id,seq,sentence,translation,source)
+                   VALUES (%s,%s,%s,%s,%s,%s)""",
+                (word_id, book_id, nxt, raw, it.get("translation") or "", source),
+            )
+            if affected:
+                break
+            # A concurrent insert took this seq; re-read and try the next one.
+
+
 def log_answer(conn, uid, p, action, value=None, correct=None, assessment=None):
     execute(
         conn,
@@ -136,34 +175,78 @@ def plan_totals(conn, uid, plan_id, min_round, max_round):
     return {"done": int(row["done"] or 0), "total": int(row["total"] or 0)}
 
 
-def _choice_options(conn, book, word_id, translation, n=4):
-    """R1 objective check: correct meaning + distractors from the same book.
+def _han_chars(text):
+    """Chinese characters only, used to gauge 义近 (meaning overlap)."""
+    return {ch for ch in (text or "") if "\u4e00" <= ch <= "\u9fff"}
 
-    Distractors come from other words in the current book, never from the
-    current word. Deterministic order (by id) so a refresh does not reshuffle
-    the options under the learner; the correct one is NOT marked server-side.
+
+def _confusability(target_word, target_tr, cand_word, cand_tr):
+    """How easily a learner would mix up two words: 形近 or 义近.
+
+    形近 = English spellings look alike (adapt/adopt/adept); 义近 = the Chinese
+    glosses share characters (采用/采纳). Both are cheap and need no similarity
+    index: SequenceMatcher on short strings plus a Jaccard on Chinese chars.
+    A high score makes a good R1 distractor because a half-remembered word is
+    exactly when a self-report ("I know it") is unreliable.
+    """
+    from difflib import SequenceMatcher
+    spell = SequenceMatcher(None, (target_word or "").lower(),
+                            (cand_word or "").lower()).ratio()
+    a, b = _han_chars(target_tr), _han_chars(cand_tr)
+    meaning = len(a & b) / len(a | b) if (a and b) else 0.0
+    return max(spell, meaning)
+
+
+def _choice_options(conn, book, word_id, word, translation, n=4):
+    """R1 objective check: correct meaning + confusable distractors.
+
+    Distractors come from other words in the current book, never the current
+    word. They are ranked by 形近/义近 confusability (see `_confusability`) so
+    adapt/adopt/adept land together instead of an arbitrary word from page one.
+
+    Three small targeted reads build the candidate pool instead of scanning the
+    first N ids: (1) shared Chinese characters in the gloss (义近), (2) words
+    near the same length as a proxy for look-alikes, (3) a plain same-book
+    fallback. Each is capped and combined, so the query stays cheap on a 7k-word
+    book. GROUP BY avoids the MySQL 3065 DISTINCT+ORDER BY trap; ordering is
+    deterministic (score desc, then gloss) so a refresh never reshuffles the
+    options. The correct answer is NOT marked server-side.
     """
     import random
     right = (translation or "").strip()
-    rows = query(
-        conn,
-        """SELECT w.translation AS translation FROM `word` w
-           WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
-             AND w.id<>%s AND w.translation IS NOT NULL
-             AND TRIM(w.translation)<>'' AND TRIM(w.translation)<>%s
-           GROUP BY w.translation ORDER BY MIN(w.id) LIMIT 60""",
-        (book_pattern(book), word_id, right),
-    )
-    pool = []
+    target = (word or "").strip().lower()
+    han = sorted(_han_chars(right))[:6]
+    lo, hi = max(1, len(target) - 2), len(target) + 2
+    base = """SELECT w.word AS word, w.translation AS translation FROM `word` w
+              WHERE CONCAT(' ', IFNULL(w.tag,''), ' ') LIKE %s
+                AND w.id<>%s AND w.translation IS NOT NULL
+                AND TRIM(w.translation)<>'' AND TRIM(w.translation)<>%s {extra}
+              GROUP BY w.word, w.translation ORDER BY MIN(w.id) LIMIT {lim}"""
+    rows = []
+    # 1) 义近: glosses sharing a Chinese character. One query per char, capped.
+    for ch in han:
+        rows += query(conn, base.format(
+            extra="AND w.translation LIKE %s", lim=40),
+            (book_pattern(book), word_id, right, f"%{ch}%"))
+    # 2) 形近 proxy: words of similar length (spelling rank decides the winner).
+    rows += query(conn, base.format(
+        extra="AND CHAR_LENGTH(w.word) BETWEEN %s AND %s", lim=160),
+        (book_pattern(book), word_id, right, lo, hi))
+    # 3) fallback so options are always full even for an isolated word.
+    rows += query(conn, base.format(extra="", lim=40),
+                  (book_pattern(book), word_id, right))
+
     seen = {norm(right)} if right else set()
+    ranked = []
     for r in rows:
         text = (r["translation"] or "").strip()
         key = norm(text)
         if not key or key in seen:
             continue
         seen.add(key)
-        pool.append(text)
-    opts = pool[:max(0, n - 1)]
+        ranked.append((_confusability(word, right, r["word"], text), text))
+    ranked.sort(key=lambda t: (-t[0], t[1]))
+    opts = [text for _, text in ranked[:max(0, n - 1)]]
     if right:
         opts.append(right)
     random.Random(word_id).shuffle(opts)
@@ -344,7 +427,7 @@ def fetch_state(conn, uid, mode, book_id, plan_id=None):
         payload = item_payload(row, plan, counts, f"r{row['round']}")
         if row["round"] == 1:
             payload["options"] = _choice_options(
-                conn, book, row["word_id"], row["translation"])
+                conn, book, row["word_id"], row["word"], row["translation"])
         elif row["round"] == 5:
             cloze = one(
                 conn,

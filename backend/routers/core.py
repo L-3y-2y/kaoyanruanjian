@@ -18,8 +18,9 @@ from llm import (
     current_model, switch_model, test_model,
 )
 from study_state import (
-    advance_state, book_pattern, book_row, fetch_state, log_answer, norm,
-    pool_size, require_mark_done, review_fail, review_pass, review_summary,
+    advance_state, book_pattern, book_row, fetch_state, log_answer,
+    log_generated_sentences, norm, pool_size, require_mark_done, review_fail,
+    review_pass, review_summary,
 )
 import scenario as scenario_service
 
@@ -619,9 +620,26 @@ def _warm_r5_cloze(uid, book_id, plan_id, words):
         from db import connect
         gen_conn = connect()
         book = book_row(gen_conn, book_id)
+        # Pull the sentences these words have already seen in ANY fill-in path
+        # (R5, article quiz, legacy learn cloze). Without this the article quiz
+        # and R5 could hand the learner the same sentence twice - the exact
+        # generation/use conflict this shared log exists to prevent.
+        word_ids = [w["id"] for w in words]
+        marks = ",".join(["%s"] * len(word_ids))
+        past = query(
+            gen_conn,
+            f"""SELECT word_id, sentence FROM `word_example`
+                WHERE book_id=%s AND word_id IN ({marks}) ORDER BY id DESC""",
+            (book_id, *word_ids),
+        )
+        by_word = {}
+        for pr in past:
+            by_word.setdefault(pr["word_id"], []).append(pr["sentence"])
         candidates = [{
             "word_id": w["id"], "word": w["word"], "pos": w["pos"] or "",
-            "translation": w["translation"] or "", "kind": "learn", "avoid": [],
+            "translation": w["translation"] or "", "kind": "learn",
+            "avoid": [scenario_service.mask_sentence(s, w["word"])
+                      for s in by_word.get(w["id"], [])[:6]],
         } for w in words]
         items = scenario_service.build_items(candidates, book, workers=3)
         gen_conn.close()
@@ -634,6 +652,9 @@ def _warm_r5_cloze(uid, book_id, plan_id, words):
                            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                         (uid, book_id, plan_id, it["word_id"], it["sentence"],
                          it["translation"], it["answer"]))
+            # Register the raw sentences in the shared avoid-log too, so the
+            # daily-article quiz never regenerates one the learner just used.
+            log_generated_sentences(conn, book_id, items, "r5_cloze")
     except Exception:
         # Best-effort: R5 falls back to dictation if sentences are unavailable.
         pass
@@ -721,20 +742,7 @@ def learn_cloze(plan_id: int, user=Depends(current_user)):
                     (user["id"], book["id"], plan_id, it["word_id"],
                      it["sentence"], it["translation"], it["answer"]),
                 )
-                nxt = one(
-                    conn,
-                    """SELECT IFNULL(MAX(seq),0)+1 AS n FROM `word_example`
-                       WHERE word_id=%s AND book_id=%s""",
-                    (it["word_id"], book["id"]),
-                )["n"]
-                execute(
-                    conn,
-                    """INSERT IGNORE INTO `word_example`
-                       (word_id, book_id, seq, sentence, translation, source)
-                       VALUES (%s,%s,%s,%s,%s,'learn_cloze')""",
-                    (it["word_id"], book["id"], nxt, it["raw"],
-                     it["translation"]),
-                )
+            log_generated_sentences(conn, book["id"], items, "learn_cloze")
 
     with transaction() as conn:
         return _learn_cloze_payload(conn, user, plan_id)

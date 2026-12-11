@@ -13,7 +13,7 @@ from content import (
 )
 from db import execute, one, query, transaction
 from llm import GenerationFailed
-from study_state import book_row, norm
+from study_state import book_row, log_generated_sentences, norm
 import scenario as scenario_service
 
 router = APIRouter()
@@ -107,19 +107,7 @@ def _save_quiz_items(conn, user, art, items):
             (user["id"], user["book_id"], art["id"], it["word_id"],
              it["sentence"], it["translation"], it["answer"], it["source"]),
         )
-        nxt = one(
-            conn,
-            """SELECT IFNULL(MAX(seq),0)+1 AS n FROM `word_example`
-               WHERE word_id=%s AND book_id=%s""",
-            (it["word_id"], user["book_id"]),
-        )["n"]
-        execute(
-            conn,
-            """INSERT IGNORE INTO `word_example`
-               (word_id, book_id, seq, sentence, translation, source)
-               VALUES (%s,%s,%s,%s,%s,'quiz')""",
-            (it["word_id"], user["book_id"], nxt, it["raw"], it["translation"]),
-        )
+    log_generated_sentences(conn, user["book_id"], items, "quiz")
 
 
 def _quiz_payload(conn, user, article_id):
