@@ -61,9 +61,43 @@ def firewall_local_only():
         return None, "netsh unavailable"
     if "localsubnet" in out.lower():
         return True, "LocalSubnet only"
-    if "规则" in out and ("任何" in out or "any" in out):
+    if "任何" in out and "local" not in out.lower():
         return False, "inbound rule allows ANY remote IP"
     return None, "rule missing or unreadable"
+
+
+def firewall_enabled():
+    """Windows Firewall must be ON for domain / private / public profiles."""
+    try:
+        out = subprocess.run(
+            ["netsh", "advfirewall", "show", "allprofiles", "state"],
+            capture_output=True, timeout=15,
+        ).stdout.decode("utf-8", "replace")
+    except Exception:
+        return None, "netsh unavailable"
+    low = out.lower()
+    on = low.count("启用") + low.count("\ton") + low.count(" on")
+    off = low.count("关闭") + low.count(" off")
+    if off:
+        return False, "a firewall profile is OFF"
+    if on >= 3:
+        return True, "domain/private/public all ON"
+    return None, "could not read profile states"
+
+
+def db_port_not_exposed():
+    """MySQL 3306 must not have any inbound allow rule (LAN included)."""
+    try:
+        out = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=all",
+             "dir=in"],
+            capture_output=True, timeout=25,
+        ).stdout.decode("utf-8", "replace")
+    except Exception:
+        return None, "netsh unavailable"
+    if "3306" in out or "mysql" in out.lower():
+        return False, "an inbound rule mentions 3306/MySQL — review it"
+    return True, "no inbound rule for 3306 (blocked by default)"
 
 
 CHECKS = []
@@ -114,7 +148,15 @@ def run_checks(mode):
     ok, detail = firewall_local_only()
     record("8000 inbound = LocalSubnet", ok is True, detail or "")
 
-    # 8. tunnel process state depends on mode
+    # 8. Windows Firewall itself must be on for every profile
+    ok, detail = firewall_enabled()
+    record("Windows Firewall ON (all profiles)", ok is True, detail or "")
+
+    # 9. database port must not be reachable from the network
+    ok, detail = db_port_not_exposed()
+    record("MySQL 3306 not exposed", ok is True, detail or "")
+
+    # 10. tunnel process state depends on mode
     running = cloudflared_running()
     if mode == "pre":
         record("no stale tunnel before start", not running,
