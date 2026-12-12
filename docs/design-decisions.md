@@ -718,3 +718,17 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 ### 41.3 验证方式
 
 前端构建通过，新 bundle `index-D1TUAXYj.js` 已由后端提供。用 Android 模拟器 Chrome（端口反向转发 `adb reverse tcp:8000 tcp:8000`）分别截图核对浅色/深色 R1 卡片与深色短文页，确认提示位置、等高选项、词性层级、跳过按钮、底部淡文案、橘色单选点都生效且无错位。注意模拟器 NAT 网段 10.0.2.x 被本机防火墙规则（只允许 LocalSubnet）挡住，所以预览走端口转发而非局域网 IP；真机 APK 仍用 `10.77.127.242:8000`，不受影响。
+
+## 42. R1 选项"未选中却带橘色高亮"的根因与修法（2026-12-12）
+
+**现象**：手机端点完「开始学习」进入 R1，进度还是 0%、没有任何作答反馈，却已有一个选项显示橘色边框 + 橘色文字，看起来像被选中。
+
+**根因**：触摸点击后浏览器会把 `:hover` 状态粘在手指离开的位置。上一屏按钮消失、新选项恰好在同一坐标渲染，于是它继承了 hover 样式。第一次只改了组件内的 `.choice-item:hover`，仍然复发——因为**全局 `style.css` 里还有一条 `button:hover:not(:disabled)`**（描 `--primary` 边框 + `--primary-deep` 文字），它对所有按钮无条件生效，穿透到选项上。
+
+**修法（三层，缺一不可）**：
+1. **全局**：`button:hover:not(:disabled)` 收进 `@media (hover: hover) and (pointer: fine)`，只有真鼠标设备才上 hover 色；
+2. **组件保底**：`@media (hover: none), (pointer: coarse)` 下强制 `.choice-item:hover` 回到中性样式（`--line-strong` 边框 + `--ink` 文字、无位移），即使浏览器仍保留 hover 状态也不上色；
+3. **焦点/高亮抑制**：`.choice-item` 加 `-webkit-tap-highlight-color: transparent`，`:focus/:focus-visible/:active` 一律 `outline: none`；`loadLearn()` 每次取新词后 `document.activeElement.blur()`，所以**第 1 个词和之后的每个词**都不会残留视觉状态。
+4. 选项列表 `<div class="choice-list" :key="state.progress_id || state.word">`，切词重建 DOM，彻底清掉上一题的节点状态。
+
+**为什么"有时第一个不出现、后面才出现"**：残留取决于手指落点是否正好压在新选项上，坐标巧合才复现；三层修法把"是否复现"变成与坐标无关的确定行为。
