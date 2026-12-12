@@ -38,6 +38,8 @@ ALLOW_LOCAL_ADMIN = (_local_admin != "0") if _local_admin else LOCAL_MODE
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") != "0"
 FORWARDED_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
                      "forwarded", "x-real-ip")
+# Host names that count as a genuine local browser for the local-mode shortcut.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 USERNAME_RE = re.compile(r"^[\w\u4e00-\u9fa5-]{2,32}$")
 
 # In-process login throttle: 5 failed attempts / 60s per (ip, username).
@@ -100,12 +102,26 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def _local_allowed(request: Request) -> bool:
-    # A reverse proxy on the same host makes every peer look like loopback.
-    # Forwarded headers are a reliable signal that the request came through a
-    # proxy, so such requests must never inherit the trusted "local" identity.
+    # A reverse proxy (or an SSH/Cloudflare tunnel) on the same host makes every
+    # peer look like loopback. Forwarded headers are one signal that the request
+    # came through a proxy, so such requests must never inherit the trusted
+    # "local" identity.
     for header in FORWARDED_HEADERS:
         if request.headers.get(header):
             return False
+    # Defence in depth: a tunnel's upstream socket genuinely originates on
+    # loopback, and some tunnels do NOT add X-Forwarded-*. The Host header still
+    # carries the public hostname in that case, which proves the browser is not
+    # a local one. Require a loopback Host too, so a public tunnel can never
+    # unlock the local placeholder / local admin shortcut even if it drops all
+    # forwarded headers.
+    host_header = request.headers.get("host", "")
+    if host_header.startswith("["):  # [::1]:8000
+        netloc = host_header[1:host_header.find("]")] if "]" in host_header else host_header[1:]
+    else:
+        netloc = host_header.rsplit(":", 1)[0] if ":" in host_header else host_header
+    if netloc and netloc.strip().lower().rstrip(".") not in LOOPBACK_HOSTS:
+        return False
     host = request.client.host if request.client else ""
     return host in ("127.0.0.1", "::1")
 
