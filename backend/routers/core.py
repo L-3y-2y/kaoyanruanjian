@@ -114,6 +114,15 @@ def list_books(user=Depends(current_user)):
                    WHERE user_id=%s AND book_id=%s""",
                 (user["id"], b["id"]),
             )["c"]
+            # Strictly per-book: words mastered in ANOTHER book do not count
+            # here, so switching shelves always starts the new one from zero.
+            # Same predicate as /api/review/stats["mastered"] for consistency.
+            b["mastered"] = one(
+                conn,
+                """SELECT COUNT(DISTINCT word_id) AS c FROM `progress`
+                   WHERE user_id=%s AND book_id=%s AND stage='mastered'""",
+                (user["id"], b["id"]),
+            )["c"]
             b["current"] = (b["id"] == user["book_id"])
         return {"books": books, "current_book_id": user["book_id"]}
 
