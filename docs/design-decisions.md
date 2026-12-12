@@ -732,3 +732,13 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 4. 选项列表 `<div class="choice-list" :key="state.progress_id || state.word">`，切词重建 DOM，彻底清掉上一题的节点状态。
 
 **为什么"有时第一个不出现、后面才出现"**：残留取决于手指落点是否正好压在新选项上，坐标巧合才复现；三层修法把"是否复现"变成与坐标无关的确定行为。
+
+## 43. Cloudflare 429 时的 cpolar 备用隧道（2026-12-12）
+
+Cloudflare 匿名 quick tunnel 在本机出口 IP 上持续返回 429（`quick tunnel provisioning failed`）。这是服务商侧限流，不是安全自检失败，也没有隧道建立。新增 cpolar 备用方案，与 Cloudflare 共用同一份 10 项只读安全自检。
+
+- `tools/CPOLAR_START.bat`：健康检查 → `tunnel_guard.py pre` → 定位 `cpolar.exe`（PATH / 常见安装目录 / `tools/cpolar`）→ 若存在 `tools/cpolar_token.txt` 则执行一次 `cpolar authtoken` → 前台 `cpolar http 8000`；进程退出后自动跑 `post`。
+- `tools/CPOLAR_STOP.bat`：只杀 `cpolar.exe`，再跑 `post`；`TUNNEL_STOP.bat` 同时兼容 cloudflared/cpolar。
+- `tunnel_guard.py` 的进程检查从只认 cloudflared 扩为同时认 cpolar，pre 禁止残留隧道，post 要求两者都已退出。
+- cpolar 官方 Windows 包是 MSI；当前 Agent 环境的安全策略禁止调用 Windows Installer，因此安装由用户双击完成。临时演示不安装 Windows 服务、不开机自启；Web UI 默认的 Remote Desktop/3389 样例隧道不得启动，只运行 `cpolar http 8000`。
+- `tools/` 已被 gitignore，`cpolar_token.txt` 不会进 Git。cpolar 客户端按功能需要与 cpolar 服务商建立出站连接；自检脚本本身仍只访问 `127.0.0.1:8000`，不写文件、不改数据库、不改防火墙。
