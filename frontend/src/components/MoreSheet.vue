@@ -7,6 +7,13 @@ import {
 
 const books = computed(() => store.books || [])
 
+// 当前书的已背熟占比，供进度条使用；总词数为 0 时按 0% 处理，避免除零。
+const masterPercent = computed(() => {
+  const total = Number(store.currentBook?.word_count || 0)
+  const done = Number(store.currentBook?.mastered || 0)
+  return total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0
+})
+
 const who = computed(() => {
   if (store.me?.local) return '本机模式'
   return store.me?.username || '我的'
@@ -57,6 +64,18 @@ async function onBook(e) {
         <select :value="store.currentBook?.id" @change="onBook">
           <option v-for="b in books" :key="b.id" :value="b.id">{{ b.name }}</option>
         </select>
+      </div>
+
+      <!-- 当前书的背诵进度：每本书各自独立，跨书背熟的不计入 -->
+      <div class="book-progress" v-if="store.currentBook">
+        <div class="bp-top">
+          <span>《{{ store.currentBook.name }}》已背熟</span>
+          <span class="bp-count"><strong>{{ store.currentBook.mastered ?? 0 }}</strong> / {{ store.currentBook.word_count ?? 0 }} 词</span>
+        </div>
+        <div class="bp-track">
+          <div class="bp-fill" :style="{ width: masterPercent + '%' }"></div>
+        </div>
+        <p class="bp-note">每本书独立计算，换书后从这本书的头开始背。</p>
       </div>
 
       <button class="sheet-row" v-if="store.health?.llm_configured" @click="ask">
@@ -114,3 +133,25 @@ async function onBook(e) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.book-progress {
+  padding: 12px 4px 4px;
+  border-top: 1px solid var(--line);
+}
+.bp-top {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  font-size: 12.5px; color: var(--ink-soft);
+}
+.bp-count { color: var(--muted); white-space: nowrap; }
+.bp-count strong { font-size: 16px; font-weight: 800; color: var(--primary-deep); }
+.bp-track {
+  height: 8px; margin-top: 9px; border-radius: 99px; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.bp-fill {
+  height: 100%; border-radius: 99px; background: var(--primary-grad);
+  transition: width .35s ease;
+}
+.bp-note { margin: 8px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+</style>
