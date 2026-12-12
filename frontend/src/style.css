@@ -379,7 +379,21 @@ button {
   transition: border-color .12s, background .12s, opacity .12s;
   font-weight: 500; font-size: 14.5px;
 }
-button:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-deep); }
+/* Hover decoration only for real pointers. On touch screens a tap leaves
+   :hover stuck on whatever element lands under the finger, which made an
+   untouched R1 option look pre-selected (orange border + orange text). */
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-deep); }
+}
+/* Runtime fallback (see main.js): once a real touch is detected, hover never
+   paints a "selected-looking" border. Covers browsers that wrongly claim
+   (hover: hover) and (pointer: fine). */
+html.touch-mode button:not(.primary):not(.ghost):hover:not(:disabled) {
+  border-color: var(--line-strong); color: var(--ink-soft);
+}
+html.touch-mode .choice-item:hover {
+  border-color: var(--line-strong); color: var(--ink); transform: none;
+}
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary {
   background: var(--primary-grad); border-color: transparent; color: #fff; font-weight: 600;

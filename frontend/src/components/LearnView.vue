@@ -136,6 +136,12 @@ async function loadPool() { pool.value = await api('/api/pool') }
 async function loadLearn() {
   state.value = await api('/api/state?mode=learn')
   resetTransient()
+  // Touch taps can leave :hover/:focus glued to the spot the finger left.
+  // Drop focus so no option can inherit a "selected-looking" style on the
+  // next word either (first word or any later one).
+  try {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+  } catch (e) { /* non-browser: ignore */ }
 }
 async function refresh() {
   loading.value = true
@@ -553,7 +559,10 @@ main > section.card { flex: 1 0 auto; }
   border: 1px solid var(--line-strong); border-radius: 12px;
   background: var(--card); color: var(--ink); font-size: 14px;
   transition: border-color .15s, transform .1s;
+  -webkit-tap-highlight-color: transparent;
 }
+/* Never paint a focus ring that could be mistaken for "this option is chosen". */
+.choice-item:focus, .choice-item:focus-visible, .choice-item:active { outline: none; }
 .pos-mark {
   color: var(--muted); font-weight: 700; font-size: 13px;
   letter-spacing: .02em; margin-right: 5px;
@@ -563,6 +572,11 @@ main > section.card { flex: 1 0 auto; }
    so an untouched R1 card can look like one choice is already selected. */
 @media (hover: hover) and (pointer: fine) {
   .choice-item:hover:not(:disabled) { border-color: var(--primary); transform: translateY(-1px); }
+}
+/* Belt and suspenders: on touch devices force the neutral look even if the
+   browser keeps a :hover state, so no option ever looks pre-selected. */
+@media (hover: none), (pointer: coarse) {
+  .choice-item:hover { border-color: var(--line-strong); color: var(--ink); transform: none; }
 }
 .choice-item:active:not(:disabled) { transform: translateY(0); }
 @media (max-width: 380px) { .choice-list { grid-template-columns: 1fr; } }
