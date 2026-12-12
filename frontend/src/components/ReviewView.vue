@@ -19,6 +19,33 @@ const confirmKnown = ref(false)
 const playState = ref('idle')
 const playMsg = ref('')
 
+// 三个统计卡片可点开看单词清单：due=今日到期 / pool=复习池中 / mastered=已背熟。
+const listBucket = ref('')
+const listWords = ref([])
+const listLoading = ref(false)
+const listError = ref('')
+const LIST_TITLES = { due: '今日到期', pool: '复习池中', mastered: '已背熟' }
+const listTitle = computed(() => LIST_TITLES[listBucket.value] || '')
+const listHint = computed(() => {
+  if (listBucket.value === 'due') return '今天需要复习的词'
+  if (listBucket.value === 'pool') return '已进入复习排期、尚未背熟的词'
+  if (listBucket.value === 'mastered') return '已走完全部间隔的词'
+  return ''
+})
+
+async function openList(bucket) {
+  listBucket.value = bucket
+  listWords.value = []
+  listError.value = ''
+  listLoading.value = true
+  try {
+    const r = await api(`/api/review/words?bucket=${bucket}`)
+    listWords.value = r.words || []
+  } catch (e) { listError.value = e.message }
+  finally { listLoading.value = false }
+}
+function closeList() { listBucket.value = '' }
+
 const subStepLabel = computed(() => {
   const s = state.value?.sub_step
   return s === 1 ? '① 认不认识' : s === 2 ? '② 听音默写' : s === 3 ? '③ 汉译英默写' : ''
@@ -150,10 +177,11 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
       <h2>复习（艾宾浩斯遗忘曲线）<span class="book-tag">{{ store.currentBook?.name }}</span></h2>
       <p class="muted">学过的词按 1 → 2 → 4 → 7 → 15 → 30 天自动排期；每次复习过三轮（认识 → 听写 → 默写），三轮都过才进入下一个间隔，全部间隔走完才算背熟。</p>
       <div class="review-stats">
-        <div class="stat"><strong>{{ stats.due }}</strong><span>今日到期</span></div>
-        <div class="stat"><strong>{{ stats.pool }}</strong><span>复习池中</span></div>
-        <div class="stat"><strong>{{ stats.mastered }}</strong><span>已背熟</span></div>
+        <button class="stat" type="button" @click="openList('due')"><strong>{{ stats.due }}</strong><span>今日到期</span></button>
+        <button class="stat" type="button" @click="openList('pool')"><strong>{{ stats.pool }}</strong><span>复习池中</span></button>
+        <button class="stat" type="button" @click="openList('mastered')"><strong>{{ stats.mastered }}</strong><span>已背熟</span></button>
       </div>
+      <p class="stat-tap-hint">点上面的数字，查看对应的单词</p>
       <p class="review-plan" v-if="stats.steps_left">
         还剩 <strong>{{ stats.steps_left }}</strong> 张卡 · 约 <strong>{{ stats.eta_minutes }}</strong> 分钟
         <span v-if="stats.weak_due" class="weak-note">· 其中 {{ stats.weak_due }} 个在短文填空里错过，排在最前</span>
@@ -214,6 +242,38 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
     </section>
   </main>
 
+  <!-- 统计卡片点开的单词清单：底部 sheet，复用全局 .sheet 体系 -->
+  <div class="sheet-backdrop" v-if="listBucket" @click.self="closeList">
+    <div class="sheet word-list-sheet">
+      <div class="grab"></div>
+      <div class="wl-head">
+        <div>
+          <h3>{{ listTitle }}<span class="book-tag">{{ store.currentBook?.name }}</span></h3>
+          <p class="sheet-sub">{{ listHint }} · 共 {{ listWords.length }} 个</p>
+        </div>
+        <button class="ghost wl-close" type="button" @click="closeList">关闭</button>
+      </div>
+      <p class="error" v-if="listError">{{ listError }}</p>
+      <p class="muted wl-loading" v-if="listLoading">正在读取单词…</p>
+      <div class="wl-scroll" v-else>
+        <div class="wl-row" v-for="(w, i) in listWords" :key="w.id">
+          <span class="wl-idx">{{ i + 1 }}</span>
+          <div class="wl-body">
+            <div class="wl-word">
+              <strong>{{ w.word }}</strong>
+              <span class="muted small">{{ w.phonetic }} {{ w.pos }}</span>
+              <button class="wl-speak" type="button" :aria-label="`朗读 ${w.word}`" @click="speak(w.word)">🔊</button>
+            </div>
+            <p class="wl-trans">{{ w.translation }}</p>
+          </div>
+        </div>
+        <div class="empty" v-if="!listWords.length && !listError">
+          {{ listBucket === 'mastered' ? '还没有背熟的单词，继续加油！' : '这个分类暂时没有单词。' }}
+        </div>
+      </div>
+    </div>
+  </div>
+
   <ConfirmDialog
     :show="confirmKnown"
     title="确认已掌握这个单词？"
@@ -237,4 +297,41 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
   font-size: 11.5px; font-weight: 700; padding: 3px 9px; border-radius: 99px;
   background: var(--primary-soft); color: var(--primary-deep); white-space: nowrap;
 }
+
+/* 三个统计卡片做成可点击：保留原 .stat 外观，补上手感与提示 */
+.review-stats .stat {
+  font: inherit; color: inherit; cursor: pointer;
+  transition: transform .12s ease, border-color .15s ease, background .15s ease;
+}
+.review-stats .stat:hover { border-color: var(--primary-2); background: var(--primary-soft); }
+.review-stats .stat:active { transform: scale(.97); }
+.review-stats .stat strong { color: var(--primary-deep); }
+.stat-tap-hint { margin: 8px 0 0; text-align: center; font-size: 11.5px; color: var(--muted); }
+
+/* 单词清单 sheet */
+.word-list-sheet { display: flex; flex-direction: column; max-height: 76vh; }
+.wl-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.wl-head h3 { margin: 0; }
+.wl-head .sheet-sub { margin: 4px 0 12px; }
+.wl-close { flex: none; padding: 6px 14px; font-size: 12.5px; }
+.wl-loading { text-align: center; padding: 30px 0; }
+.wl-scroll { overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 6px; }
+.wl-row {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 11px 2px; border-top: 1px solid var(--line);
+}
+.wl-row:first-child { border-top: 0; }
+.wl-idx {
+  flex: none; width: 22px; height: 22px; border-radius: 7px; margin-top: 1px;
+  display: grid; place-items: center; font-size: 11px; font-weight: 700;
+  background: var(--surface); color: var(--muted);
+}
+.wl-body { min-width: 0; flex: 1; }
+.wl-word { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.wl-word strong { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+.wl-speak {
+  border: 0; background: transparent; cursor: pointer; font-size: 14px;
+  padding: 0 2px; line-height: 1;
+}
+.wl-trans { margin: 3px 0 0; font-size: 12.5px; color: var(--ink-soft); line-height: 1.5; }
 </style>
