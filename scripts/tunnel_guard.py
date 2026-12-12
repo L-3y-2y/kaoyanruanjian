@@ -38,15 +38,20 @@ def request(path, method="GET", headers=None, body=None, timeout=6):
         return 0, str(exc)
 
 
-def cloudflared_running():
+def process_running(image):
     try:
         out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq cloudflared.exe"],
+            ["tasklist", "/FI", f"IMAGENAME eq {image}"],
             capture_output=True, timeout=10,
         ).stdout.decode("utf-8", "replace").lower()
-        return "cloudflared.exe" in out
+        return image.lower() in out
     except Exception:
         return False
+
+
+def tunnel_running():
+    """Any live tunnel process is stale/unsafe depending on the mode."""
+    return process_running("cloudflared.exe") or process_running("cpolar.exe")
 
 
 def firewall_local_only():
@@ -157,10 +162,10 @@ def run_checks(mode):
     record("MySQL 3306 not exposed", ok is True, detail or "")
 
     # 10. tunnel process state depends on mode
-    running = cloudflared_running()
+    running = tunnel_running()
     if mode == "pre":
         record("no stale tunnel before start", not running,
-               "none" if not running else "cloudflared already running")
+               "none" if not running else "cloudflared/cpolar already running")
     else:
         record("tunnel closed", not running,
                "none" if not running else "STILL RUNNING")

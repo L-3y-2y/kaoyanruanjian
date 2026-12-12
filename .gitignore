@@ -30,7 +30,8 @@ Thumbs.db
 *.log
 
 # ---- local Android build toolchain (JDK zip + extracted JDK, ~500 MB) ----
-tools/
+tools/*
+!tools/*.bat
 
 # ---- Android build outputs (regenerate with `npm run build && npx cap sync android`) ----
 frontend/android/.gradle/
