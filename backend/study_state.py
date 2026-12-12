@@ -390,6 +390,49 @@ def review_summary(conn, uid, book_id):
     }
 
 
+# Word lists behind the three clickable review-stat cards. Each WHERE clause
+# mirrors its counter exactly so the number on the card equals the number of
+# rows you see when you tap it - review_summary()["due"], review_stats()["pool"]
+# and review_stats()["mastered"] respectively.
+REVIEW_LIST_SQL = {
+    "due": """
+        SELECT w.id, w.word, w.phonetic, w.pos, w.translation,
+               p.review_round, p.review_stage, p.cloze_wrong
+        FROM `progress` p JOIN `word` w ON w.id = p.word_id
+        WHERE p.user_id=%s AND p.book_id=%s AND p.round=5 AND p.status='done'
+          AND p.stage='memorized' AND p.next_due_at <= CURDATE()
+          AND p.review_round < 3
+        ORDER BY p.cloze_wrong DESC, p.review_round ASC, p.id ASC
+    """,
+    "pool": """
+        SELECT w.id, w.word, w.phonetic, w.pos, w.translation,
+               p.review_round, p.review_stage, p.cloze_wrong
+        FROM `progress` p JOIN `word` w ON w.id = p.word_id
+        WHERE p.user_id=%s AND p.book_id=%s AND p.round=5 AND p.status='done'
+          AND p.stage='memorized'
+        ORDER BY p.cloze_wrong DESC, p.next_due_at ASC, p.id ASC
+    """,
+    "mastered": """
+        SELECT DISTINCT w.id, w.word, w.phonetic, w.pos, w.translation
+        FROM `progress` p JOIN `word` w ON w.id = p.word_id
+        WHERE p.user_id=%s AND p.book_id=%s AND p.stage='mastered'
+        ORDER BY w.word ASC
+    """,
+}
+
+
+def review_word_list(conn, uid, book_id, bucket):
+    """Read-only word list for one review-stat card.
+
+    `bucket` is one of due/pool/mastered; the SQL is deliberately the same
+    predicate as the matching counter, so card number == list length.
+    """
+    sql = REVIEW_LIST_SQL.get(bucket)
+    if not sql:
+        raise HTTPException(status_code=400, detail="unknown review bucket")
+    return [dict(r) for r in query(conn, sql, (uid, book_id))]
+
+
 def _learn_plan(conn, uid, book_id):
     """Today's plan FOR THE CURRENT BOOK, preferring an in-progress batch."""
     plan = one(

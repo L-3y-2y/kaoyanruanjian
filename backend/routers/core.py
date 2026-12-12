@@ -20,7 +20,7 @@ from llm import (
 from study_state import (
     advance_state, book_pattern, book_row, fetch_state, log_answer,
     log_generated_sentences, norm, pool_size, require_mark_done, review_fail,
-    review_pass, review_summary,
+    review_pass, review_summary, review_word_list,
 )
 import scenario as scenario_service
 
@@ -834,3 +834,20 @@ def review_stats(user=Depends(current_user)):
         summary = review_summary(conn, uid, book["id"])
         return {"due": summary["due"], "pool": int(pool), "mastered": int(mastered),
                 **summary, "book_id": book["id"], "book_name": book["name"]}
+
+
+@router.get("/api/review/words")
+def review_words(bucket: str = "due", user=Depends(current_user)):
+    """Read-only word list behind a review-stat card.
+
+    `bucket` is due / pool / mastered. The predicate mirrors the matching
+    counter in /api/review/stats, so the card number == number of rows here.
+    """
+    if bucket not in ("due", "pool", "mastered"):
+        raise HTTPException(status_code=400, detail="bucket must be due/pool/mastered")
+    uid = user["id"]
+    with transaction() as conn:
+        book = book_row(conn, user["book_id"])
+        words = review_word_list(conn, uid, book["id"], bucket)
+        return {"bucket": bucket, "words": words, "total": len(words),
+                "book_id": book["id"], "book_name": book["name"]}
