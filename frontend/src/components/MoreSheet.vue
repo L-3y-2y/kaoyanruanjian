@@ -120,9 +120,10 @@ async function onBook(e) {
         <span class="ar">›</span>
       </button>
 
-      <button class="sheet-row" v-if="store.me && !store.me.local" @click="logout">
+      <!-- 退出登录会退回本机模式，这是管理员/调试用的能力，普通账号不暴露 -->
+      <button class="sheet-row" v-if="store.me?.is_admin && !store.me.local" @click="logout">
         <span class="ic">退</span>
-        <span class="tx"><b>退出登录</b><span>回到本机模式</span></span>
+        <span class="tx"><b>退出登录</b><span>回到本机模式（管理员）</span></span>
         <span class="ar">›</span>
       </button>
 
