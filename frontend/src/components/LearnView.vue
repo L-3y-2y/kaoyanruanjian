@@ -360,7 +360,7 @@ onBeforeUnmount(() => {
           <span>{{ state.pos || '' }} {{ state.translation }}</span>
           <button class="ghost" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         </div>
-        <div class="choice-list" v-if="!revealed && choiceOptions.length">
+        <div class="choice-list" :key="state.progress_id || state.word" v-if="!revealed && choiceOptions.length">
           <button v-for="(op, oi) in choiceOptions" :key="oi" class="choice-item"
                   :disabled="busy" @click="submit({ action: 'choice', value: op.text })">
             <span v-if="op.pos" class="pos-mark">{{ op.pos }}</span>{{ op.body }}
@@ -558,7 +558,12 @@ main > section.card { flex: 1 0 auto; }
   color: var(--muted); font-weight: 700; font-size: 13px;
   letter-spacing: .02em; margin-right: 5px;
 }
-.choice-item:hover:not(:disabled) { border-color: var(--primary); transform: translateY(-1px); }
+/* Only show hover feedback on devices with a real pointer. On touch screens a
+   tap leaves :hover "stuck" on whichever option happens to sit under the tap,
+   so an untouched R1 card can look like one choice is already selected. */
+@media (hover: hover) and (pointer: fine) {
+  .choice-item:hover:not(:disabled) { border-color: var(--primary); transform: translateY(-1px); }
+}
 .choice-item:active:not(:disabled) { transform: translateY(0); }
 @media (max-width: 380px) { .choice-list { grid-template-columns: 1fr; } }
 </style>
