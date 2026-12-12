@@ -88,10 +88,7 @@ onMounted(async () => {
           <ReadingView v-else-if="store.activeTab === 'reading'" :key="'reading-' + store.currentBook?.id" />
           <WordBank v-else-if="store.activeTab === 'wordbank'" />
 
-          <footer>
-            进度、短文快照与答卷只存在服务端 MySQL 的 {{ store.health?.database || 'kaoyanruanjian' }} 库里；
-            刷新、换设备都会接着上次继续。短文与周阅读不计入五轮，也不改动两级状态。
-          </footer>
+          <footer>学习进度已同步云端，换设备无缝继续</footer>
 
           <TabBar />
         </template>

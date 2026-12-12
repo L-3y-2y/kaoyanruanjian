@@ -1,7 +1,7 @@
 :root {
   color-scheme: light;
   /* ---- palette (light / 移动优先 · 珊瑚净色) ---- */
-  --bg: #f2f3f7;
+  --bg: #f4f5f7;
   --bg-2: #eceef4;
   --card: #ffffff;
   --ink: #16181d;
@@ -9,6 +9,13 @@
   --muted: #8a90a2;
   --line: #eceef3;
   --line-strong: #dfe2ea;
+  --hairline: rgba(150, 150, 150, 0.3);
+  --footer-ink: #b5bac4;
+  --soft-btn-bg: #f8f8f8;
+  --soft-btn-ink: #666666;
+  --soft-btn-line: #eaeaea;
+  --disabled-bg: #e0e0e0;
+  --disabled-ink: #999999;
 
   --primary: #ff6b4a;
   --primary-2: #ff8f6b;
@@ -47,7 +54,7 @@
   --glow: rgba(255, 107, 74, .5);
 
   --shadow-sm: 0 1px 2px rgba(22, 24, 29, .04);
-  --shadow: 0 2px 6px rgba(22, 24, 29, .04), 0 12px 28px -18px rgba(22, 24, 29, .22);
+  --shadow: 0 4px 12px rgba(0, 0, 0, .03);
   --shadow-lg: 0 24px 60px -22px rgba(22, 24, 29, .3);
 
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
@@ -66,6 +73,13 @@
   --muted: #868da0;
   --line: #232833;
   --line-strong: #2e3442;
+  --hairline: rgba(255, 255, 255, 0.18);
+  --footer-ink: #4c505c;
+  --soft-btn-bg: transparent;
+  --soft-btn-ink: #a0a0a5;
+  --soft-btn-line: #3a3a3c;
+  --disabled-bg: #2a2d36;
+  --disabled-ink: #6d7280;
 
   --primary: #ff7a5c;
   --primary-2: #ffa48a;
@@ -86,7 +100,7 @@
   --code-bg: #262d42;
   --panel: rgba(23, 29, 46, .9);
   --panel-border: rgba(255, 255, 255, .08);
-  --glow: rgba(99, 102, 241, .6);
+  --glow: rgba(255, 107, 74, .45);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, .4);
   --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px -12px rgba(0, 0, 0, .5);
@@ -152,7 +166,8 @@ h1, h2, h3 { letter-spacing: -.2px; }
 .ok-note { color: var(--ok); font-weight: 700; margin: 12px 0 4px; }
 .bad-note { color: var(--warn); font-weight: 700; margin: 12px 0 4px; }
 
-.header-right { display: flex; align-items: center; gap: 8px; flex: none; }
+.header-right { display: flex; align-items: center; gap: 6px; flex: none; }
+.header-right > button { height: 30px; }
 
 .db-chip {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -193,29 +208,29 @@ h1, h2, h3 { letter-spacing: -.2px; }
 button.tiny { padding: 5px 11px; font-size: 12px; border-radius: 8px; }
 
 .theme-toggle {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 9px 13px; font-size: 12.5px; border-radius: var(--r-sm);
-  background: var(--card); border: 1px solid var(--line); color: var(--ink-soft); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 11px; font-size: 12.5px; border-radius: var(--r-sm);
+  background: transparent; border: 1px solid var(--hairline); color: var(--ink-soft); cursor: pointer;
 }
 .theme-toggle:hover { border-color: var(--primary); color: var(--primary-deep); }
 button.ai-btn {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 9px 14px 9px 12px; font-size: 12.5px; font-weight: 600;
-  border-radius: var(--r-sm); border: 1px solid transparent;
-  background: var(--primary-grad); color: #fff;
-  box-shadow: 0 6px 16px -9px var(--glow);
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 0 11px; font-size: 12.5px; font-weight: 600;
+  border-radius: var(--r-sm); border: 1px solid var(--hairline);
+  background: transparent; color: var(--primary-deep);
+  box-shadow: 0 4px 12px -8px var(--glow);
 }
-button.ai-btn:hover:not(:disabled) { color: #fff; border-color: transparent; filter: brightness(1.06); }
+button.ai-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-deep); }
 button.ai-btn:active:not(:disabled) { transform: translateY(1px); }
-.ai-spark { font-size: 13px; line-height: 1; }
+.ai-spark { font-size: 13px; line-height: 1; color: var(--primary); }
 @media (max-width: 380px) {
   .ai-label { display: none; }
-  button.ai-btn { padding: 9px 11px; }
+  button.ai-btn { padding: 0 9px; }
 }
 button.avatar-btn {
-  width: 38px; height: 38px; padding: 0; border-radius: 50%;
-  display: grid; place-items: center; font-size: 13px; font-weight: 600;
-  background: var(--primary-soft); color: var(--primary-deep); border: 1px solid transparent;
+  width: 30px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; font-size: 12.5px; font-weight: 600;
+  background: transparent; color: var(--primary-deep); border: 1px solid var(--hairline);
 }
 
 /* ------------------------------------------------------------------ 底部导航 */
@@ -371,6 +386,10 @@ button.primary {
   box-shadow: 0 8px 18px -10px var(--glow);
 }
 button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.04); }
+button.primary:disabled {
+  background: var(--disabled-bg); color: var(--disabled-ink);
+  border-color: transparent; box-shadow: none; opacity: 1; cursor: not-allowed;
+}
 button.ghost { background: var(--primary-soft); border-color: transparent; color: var(--primary-deep); }
 button.ghost:hover:not(:disabled) { filter: brightness(.98); }
 
@@ -383,6 +402,7 @@ input, textarea, select {
 input:focus, textarea:focus {
   border-color: var(--primary); background: var(--card);
 }
+input[type="radio"] { accent-color: var(--primary); }
 textarea { resize: vertical; min-height: 88px; }
 select { background: var(--card); }
 
@@ -411,9 +431,10 @@ code { background: var(--code-bg); padding: 1px 6px; border-radius: 5px; font-si
 .quiz-meta p { margin: 3px 0 0; }
 .known-btn {
   margin-left: auto; flex: none; white-space: nowrap; padding: 8px 13px; font-size: 12.5px; border-radius: 10px;
-  background: var(--ok-soft); color: var(--ok); border: 1px solid transparent;
-  font-weight: 600; cursor: pointer;
+  background: var(--soft-btn-bg); color: var(--soft-btn-ink); border: 1px solid var(--soft-btn-line);
+  font-weight: 500; cursor: pointer;
 }
+.known-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-deep); }
 .known-btn:disabled { opacity: .5; cursor: default; }
 .review-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 4px; }
 .stat { text-align: center; padding: 14px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
@@ -476,7 +497,7 @@ code { background: var(--code-bg); padding: 1px 6px; border-radius: 5px; font-si
 .back { margin-bottom: 16px; }
 
 footer {
-  text-align: center; color: var(--muted); font-size: 12px;
+  text-align: center; color: var(--footer-ink); font-size: 11.5px;
   margin-top: auto; padding-top: 30px; line-height: 1.7;
 }
 

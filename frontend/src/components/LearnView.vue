@@ -37,6 +37,16 @@ const r5Feedback = ref('')
 const r5Hint = ref(false)
 const flashText = ref('✓ 默写正确，做得好！')
 
+// R1 选项里的词性（n. / v. / adj. 等）单独成层；提交时仍用服务端原始文本。
+const POS_PREFIX = /^\s*((?:(?:n|v|vt|vi|adj|adv|prep|conj|pron|art|int|num|aux|a)\.\s*)+)/i
+function choiceParts(text) {
+  const s = String(text || '')
+  const m = s.match(POS_PREFIX)
+  return m ? { pos: m[1].trim(), body: s.slice(m[0].length) } : { pos: '', body: s }
+}
+const choiceOptions = computed(() =>
+  (state.value?.options || []).map(op => ({ ...op, ...choiceParts(op.text) })))
+
 async function checkR5Cloze() {
   if (!state.value?.cloze_id || !input.value.trim()) return
   await submit({
@@ -344,15 +354,16 @@ onBeforeUnmount(() => {
 
       <template v-if="state.kind === 'r1'">
         <div class="word-big">{{ state.word }}</div>
+        <p class="hint choice-hint" v-if="!revealed">看英文，选出正确的汉语意思（四选一）。</p>
         <div class="reveal" v-if="revealed">
           <span class="phonetic">{{ state.phonetic || '' }}</span>
           <span>{{ state.pos || '' }} {{ state.translation }}</span>
           <button class="ghost" @click="speak(state.speak_text)">{{ playLabel('播放读音') }}</button>
         </div>
-        <div class="choice-list" v-if="!revealed && state.options?.length">
-          <button v-for="(op, oi) in state.options" :key="oi" class="choice-item"
+        <div class="choice-list" v-if="!revealed && choiceOptions.length">
+          <button v-for="(op, oi) in choiceOptions" :key="oi" class="choice-item"
                   :disabled="busy" @click="submit({ action: 'choice', value: op.text })">
-            {{ op.text }}
+            <span v-if="op.pos" class="pos-mark">{{ op.pos }}</span>{{ op.body }}
           </button>
         </div>
         <div class="actions">
@@ -366,7 +377,6 @@ onBeforeUnmount(() => {
             <button class="primary" :disabled="busy" @click="submit({ action: 'known' })">认识，下一个</button>
           </template>
         </div>
-        <p class="hint" v-if="!revealed">看英文，选出正确的汉语意思（四选一）。</p>
         <p class="bad-note" v-if="shownAnswer && !pendingNext">选错了，正确答案是「{{ shownAnswer }}」，记住再继续。</p>
       </template>
 
@@ -533,16 +543,22 @@ main > section.card { flex: 1 0 auto; }
 .answer-row input { flex: 1; min-width: 0; }
 .answer-row button { flex: none; }
 .question { margin-bottom: 18px; }
+.choice-hint { margin: 6px 0 14px; }
 .choice-list {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 18px 0 4px;
+  display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0 0 4px;
 }
 .choice-item {
-  min-height: 52px; padding: 10px 12px; text-align: left; line-height: 1.45;
+  min-height: 80px; padding: 12px 14px; text-align: left; line-height: 1.5;
+  display: flex; align-items: center; flex-wrap: wrap; align-content: center;
   border: 1px solid var(--line-strong); border-radius: 12px;
   background: var(--card); color: var(--ink); font-size: 14px;
   transition: border-color .15s, transform .1s;
 }
-.choice-item:hover:not(:disabled) { border-color: var(--accent); transform: translateY(-1px); }
+.pos-mark {
+  color: var(--muted); font-weight: 700; font-size: 13px;
+  letter-spacing: .02em; margin-right: 5px;
+}
+.choice-item:hover:not(:disabled) { border-color: var(--primary); transform: translateY(-1px); }
 .choice-item:active:not(:disabled) { transform: translateY(0); }
 @media (max-width: 380px) { .choice-list { grid-template-columns: 1fr; } }
 </style>
