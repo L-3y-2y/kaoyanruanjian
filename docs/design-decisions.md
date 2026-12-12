@@ -693,3 +693,28 @@ eta_seconds = s1*(5+18+22) + s2*(18+22) + s3*22
 构建环境都放在项目内、不写系统目录：`tools/jdk-17.0.21.1+2`（微软 OpenJDK zip 解压）、`tools/gradle-8.11.1-bin.zip`（腾讯云镜像，官方源经代理超时）。本机 Android SDK 有 platform 26/36、build-tools 34~37 但没有 35，所以 `variables.gradle` 里 compile/target 改成 36，`app/build.gradle` 钉住 build-tools 36.0.0；Manifest 加 `usesCleartextTraffic` 允许局域网 HTTP。`build_apk.bat` 一键重建：npm build → cap sync → gradlew assembleDebug → 复制到 `releases/kaoyanwords-debug.apk`。
 
 产物是 debug 签名（Android Debug 证书），自用侧载足够；包名 `com.li3y2y.kaoyanwords`，版本 1.0，3.7 MB，SHA256 `e2e5e038092554bf2e7deb4d20e6ae8b9be83a3e7c2f925f453765bc7977d3ca`。服务器地址写在 `frontend/capacitor.config.json` 的 `server.url`，换 WiFi 导致 IP 变化时要改这里再跑一次 `build_apk.bat`。
+
+---
+
+## 41. 界面美化清单落地（2026-12-12）
+
+按用户给的「通用布局 / 浅色 / 深色」清单逐项核对后实施。有两点和清单原话不同：一是 CSS 变量体系（`--bg`/`--card`/`--ink`/`--primary` 等，`[data-theme="dark"]` 覆盖）在本项目**早已存在**，这次只是新增了 `--hairline`、`--footer-ink`、`--soft-btn-bg/-ink/-line`、`--disabled-bg/-ink` 六个 token，没有推倒重写；二是选项容器沿用已有类名 `.choice-list`，规则与清单里的 `.options-container` 等价（两列 `1fr 1fr`、`gap: 12px`），避免无谓改名。
+
+### 41.1 通用结构
+
+- TopBar 三个按钮（英语 AI / 主题切换 / 头像）统一 `height: 30px`、透明底、1px 细灰边框（暗色下用半透明白），右侧容器 `gap: 6px`；英语 AI 不再用珊瑚实心渐变，只留一点橘色微光。
+- R1 提示语从选项下方移到单词正下方，视线顺序变成「单词 → 提示 → 选项」。
+- 选项卡片高度从 52px 提到 80px，改为 flex 垂直居中，两列严格等高。
+- 释义开头的 `n.` / `v.` / `adj.` 等词性用正则拆出，包进 `<span class="pos-mark">` 灰色加粗；提交仍用服务端原始 `op.text`，判分不受影响。
+- 顺手修掉 `.choice-item:hover` 引用未定义 `--accent` 的旧笔误，改为 `--primary`。
+
+### 41.2 主题差异
+
+- 底部说明从「进度、短文快照与答卷只存在服务端 MySQL…」改成「学习进度已同步云端，换设备无缝继续」，浅色 `#b5bac4`、深色 `#4c505c`，字号降到 11.5px。
+- 「熟知·跳过」浅色为白底灰字浅灰边框，深色为透明底深灰边框浅灰字，统一走新 token。
+- 主按钮禁用态不再用渐变暗红叠 opacity，改为实色灰底灰字 + `cursor: not-allowed`。
+- 浅色背景 `#f4f5f7`，卡片阴影收敛为 `0 4px 12px rgba(0,0,0,.03)`；深色 `--glow` 从蓝紫改为珊瑚橘，单选框 `accent-color: var(--primary)`，选中圆点由亮蓝变橘。
+
+### 41.3 验证方式
+
+前端构建通过，新 bundle `index-D1TUAXYj.js` 已由后端提供。用 Android 模拟器 Chrome（端口反向转发 `adb reverse tcp:8000 tcp:8000`）分别截图核对浅色/深色 R1 卡片与深色短文页，确认提示位置、等高选项、词性层级、跳过按钮、底部淡文案、橘色单选点都生效且无错位。注意模拟器 NAT 网段 10.0.2.x 被本机防火墙规则（只允许 LocalSubnet）挡住，所以预览走端口转发而非局域网 IP；真机 APK 仍用 `10.77.127.242:8000`，不受影响。
