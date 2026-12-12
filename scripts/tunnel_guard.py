@@ -12,6 +12,7 @@ so the .bat won't open a tunnel.
 """
 
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -91,18 +92,32 @@ def firewall_enabled():
 
 
 def db_port_not_exposed():
-    """MySQL 3306 must not have any inbound allow rule (LAN included)."""
+    """MySQL 3306 must not have an enabled inbound ALLOW rule.
+
+    A matching *Block* rule is the desired hardening, not a failure. Querying
+    only enabled inbound Allow rules also avoids mistaking a Block rule's name
+    or description for an exposure.
+    """
     try:
         out = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule", "name=all",
-             "dir=in"],
-            capture_output=True, timeout=25,
+            ["netsh", "advfirewall", "firewall", "show", "rule",
+             "name=all", "dir=in", "verbose"],
+            capture_output=True, timeout=15,
         ).stdout.decode("utf-8", "replace")
     except Exception:
         return None, "netsh unavailable"
-    if "3306" in out or "mysql" in out.lower():
-        return False, "an inbound rule mentions 3306/MySQL — review it"
-    return True, "no inbound rule for 3306 (blocked by default)"
+    # netsh's verbose output is sectioned by rule name. Ignore disabled rules
+    # and Block rules: a 3306 Block rule is the desired hardening.
+    sections = re.split(r"(?m)(?=^(?:规则名称|Rule Name):)", out)
+    for section in sections:
+        if not re.search(r"\b3306\b", section):
+            continue
+        if re.search(r"(?m)^(?:已启用|Enabled):\s*(?:否|No)\b", section):
+            continue
+        if re.search(r"(?m)^(?:操作|Action):\s*(?:阻止|Block)\b", section):
+            continue
+        return False, "an enabled inbound rule may allow TCP 3306 — review it"
+    return True, "no inbound Allow rule for TCP 3306"
 
 
 CHECKS = []
