@@ -183,11 +183,12 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
       </div>
       <p class="stat-tap-hint">点上面的数字，查看对应的单词</p>
       <p class="review-plan" v-if="stats.steps_left">
-        还剩 <strong>{{ stats.steps_left }}</strong> 张卡 · 约 <strong>{{ stats.eta_minutes }}</strong> 分钟
+        今天要复习 <strong>{{ stats.due }}</strong> 个词 · 约 <strong>{{ stats.eta_minutes }}</strong> 分钟
         <span v-if="stats.weak_due" class="weak-note">· 其中 {{ stats.weak_due }} 个在短文填空里错过，排在最前</span>
+        <span class="plan-detail">每个词依次过「认识 → 听写 → 默写」三关，今天共需完成 <strong>{{ stats.steps_left }}</strong> 关</span>
       </p>
       <p class="review-plan muted" v-else-if="stats.steps_done_today">
-        今天的到期词已经过完（{{ stats.steps_done_today }} 张卡），明天按间隔继续。
+        今天的到期词已经过完（完成 {{ stats.steps_done_today }} 关），明天按间隔继续。
       </p>
     </section>
 
@@ -292,6 +293,8 @@ onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
 }
 .review-plan { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
 .review-plan strong { color: var(--ink); font-weight: 700; }
+.plan-detail { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+.plan-detail strong { color: var(--primary-deep); }
 .weak-note { color: var(--primary-deep); }
 .weak-chip {
   font-size: 11.5px; font-weight: 700; padding: 3px 9px; border-radius: 99px;
